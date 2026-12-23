@@ -206,7 +206,12 @@ jobs:
                 "$k=$v" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
               }
               if ($k -eq 'Path') {
-                $v -split ';' | Where-Object { $_ } | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+                # Only what Visual Studio adds. GitHub puts each line before the ones above it, so they
+                # go backwards; adding the whole PATH would turn it round and hide the real Python.
+                $known = $env:Path -split ';'
+                $added = @($v -split ';' | Where-Object { $_ -and $known -notcontains $_ })
+                [array]::Reverse($added)
+                $added | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
               }
             }
           }
