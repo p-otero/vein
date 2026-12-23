@@ -348,7 +348,7 @@ fn Launcher.index_root(mut l: Launcher) {
     let hays: Vec<str> = []
     let defs = commands()
     for i in 0u64..defs.len() {
-        let extra = if defs[i].id == .CaptureText { " capture OCR" } else if defs[i].target is .Capture(_) { " capture" } else { "" }
+        let extra = if defs[i].id == .CaptureText { " capture OCR" } else if defs[i].id == .CaptureScroll { " capture scroll long" } else if defs[i].target is .Capture(_) { " capture" } else { "" }
         hays.push("${defs[i].name} Vein command$extra ${l.commands[i].alias}")
         items.push(RootItem { kind: .Command, id: defs[i].key.clone(), title: defs[i].name.clone(), alias: l.commands[i].alias.clone(), uses: l.commands[i].uses, used: l.commands[i].used })
     }

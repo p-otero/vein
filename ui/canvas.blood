@@ -41,6 +41,8 @@ pub struct Canvas {
     height: i32
     scale: f32
     px: Vec<u32> = []
+    /// Per-row checksum of the last presented frame, so only changed scanlines are blitted.
+    row_hash: Vec<u32> = []
     fonts: Fonts
     tones: Vec<u8> = tones()
     icons: Map<u64, Glyph> = Map.new()
@@ -49,7 +51,62 @@ pub struct Canvas {
 }
 
 pub fn Canvas.new(width: i32, height: i32, scale: f32) -> Canvas {
-    Canvas { width, height, scale, px: Vec.filled((width * height).to_u64(), 0u32), fonts: Fonts.new(), clip: [0i32, 0i32, width, height] }
+    let c = Canvas { width, height, scale, px: if width > 1i32 && height > 1i32 { Vec.filled((width * height).to_u64(), 0u32) } else { [] }, fonts: Fonts.new(), clip: [0i32, 0i32, width, height] }
+    if width > 1i32 && height > 1i32 { c.fonts.ready() }
+    c
+}
+
+pub fn Canvas.resize(mut c: Canvas, width: i32, height: i32, scale: f32) {
+    c.fonts.ready()
+    if c.scale != scale { c.fonts.glyphs.clear(); c.fonts.masks.clear(); c.icons.clear() }
+    c.width = width
+    c.height = height
+    c.scale = scale
+    c.px = Vec.filled((width * height).to_u64(), 0u32)
+    c.row_hash.clear()
+    c.clip = [0i32, 0i32, width, height]
+}
+
+pub fn Canvas.invalidate(mut c: Canvas) { c.row_hash.clear() }
+
+@overflow(wrap)
+fn hash_row(px: [u32], from: u64, n: u64) -> u32 {
+    let h: u32 = 2166136261u32
+    for i in 0u64..n { h = (h ^ px[from + i]) * 16777619u32 }
+    h
+}
+
+/// Update `row_hash` and return the tight `[y0, y1)` vertical band of scanlines that changed.
+pub fn Canvas.changed_rows(mut c: Canvas) -> (i32, i32) {
+    let w = c.width.to_u64()
+    let h = c.height.to_u64()
+    if w == 0u64 || h == 0u64 || c.px.len() < w * h { return (0i32, 0i32) }
+    let full = c.row_hash.len() != h
+    if full { c.row_hash = Vec.filled(h, 0u32) }
+    let first: i32 = c.height
+    let last: i32 = 0i32
+    let px = c.px.view_of()
+    for y in 0u64..h {
+        let sum = hash_row(px, y * w, w)
+        if full || c.row_hash[y] != sum {
+            c.row_hash[y] = sum
+            let yi = y.to_i32()
+            if yi < first { first = yi }
+            last = yi + 1i32
+        }
+    }
+    if full { (0i32, c.height) } else if first < last { (first, last) } else { (0i32, 0i32) }
+}
+
+pub fn Canvas.rehash_rows(mut c: Canvas, y0: i32, y1: i32) {
+    let w = c.width.to_u64()
+    let h = c.height.to_u64()
+    if c.row_hash.len() != h || c.px.len() < w * h { return }
+    let px = c.px.view_of()
+    for y in std.num.max(y0, 0i32)..std.num.min(y1, c.height) {
+        let yu = y.to_u64()
+        c.row_hash[yu] = hash_row(px, yu * w, w)
+    }
 }
 
 fn blend(under: u32, over: u32, alpha: u32) -> u32 {

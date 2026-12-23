@@ -2,7 +2,7 @@
 namespace vein
 
 /// Work for each thread, and what they answer.
-pub enum ImageJob { Preview(i64, str), Copy(str, bool), Keep(Copied, str), Captured(Vec<u8>, bool) }
+pub enum ImageJob { Preview(i64, str), Copy(str, bool), Keep(Copied, str), Captured(Vec<u8>, bool), Scroll(Zone) }
 pub enum AppJob { Discover, Icons(Vec<IconWanted>) }
 pub enum FileJob { Search(str), Release }
 pub enum TextJob { Read(i64, str), Screen(Vec<u8>), CheckUpdate }
@@ -353,7 +353,7 @@ fn Runtime.on_hotkey(mut r: Runtime, k: Lanes, id: i32) needs { std.sys.Fs, std.
 fn Runtime.fit(mut r: Runtime) needs { Win, Uia } {
     let (scale, w, h) = centre(r.window)
     if r.v.c.scale != scale || r.v.c.width != w || r.v.c.height != h {
-        r.v.c = Canvas.new(w, h, scale)
+        r.v.c.resize(w, h, scale)
         r.v.wrapped_for = ""
     } else if r.v.c.px.len() == 0u64 { r.v.c.px = Vec.filled((w * h).to_u64(), 0u32) }
 }
@@ -368,6 +368,7 @@ fn Runtime.open_window(mut r: Runtime) needs { std.sys.Clock, Win, Mem, Uia } {
         r.v.mouse_x = -1.0
         r.v.mouse_y = -1.0
         // Shown only once it is painted, or it would appear black for a moment.
+        r.v.c.invalidate()
         let _ = Win.dwm_set(r.window, 13u32, [1i32], 4u32)
         let _ = Win.show(r.window, 5i32)
         r.shown = true
@@ -387,6 +388,9 @@ fn Runtime.close_window(mut r: Runtime, k: Lanes) needs { Win, Uia } {
     r.closed = true
     r.selecting = false
     r.v.c.px = []
+    r.v.c.invalidate()
+    r.v.caret_bg = []
+    r.v.caret_box = [0i32, 0i32, 0i32, 0i32]
     r.v.wrapped = []
     r.v.wrapped_for = ""
     r.v.hits = []
@@ -399,7 +403,8 @@ fn give_back_memory() needs { Win, Uia } { let _ = Win.heap_option(0u64, 3i32, [
 
 fn Runtime.paint(mut r: Runtime) needs { Win, Mem, Uia } {
     r.v.draw(mut r.l)
-    present(r.window, r.v.c)
+    let (y0, y1) = r.v.c.changed_rows()
+    if y1 > y0 { present_rect(r.window, r.v.c, 0i32, y0, r.v.c.width, y1) }
     r.v.tell(r.l, r.window, r.speech, r.focused)
     r.dirty = false
     r.hovered = r.under()
@@ -572,8 +577,12 @@ fn Runtime.on_overlay(mut r: Runtime, k: Lanes, m: [u64; 6]) -> bool needs { Win
     if move one is .Some(o) {
         let step = o.on_message(m[1].to_u32(), m[2], m[3].to_i64())
         if step == .Continue { r.overlay = .Some(move o) } else {
+            let scroll_zone = if o.kind == .Scroll && step == .Finish { (o.s.selection ?? NOWHERE).shared(o.shot.area) } else { NOWHERE }
             let dib = o.close(step)
-            if dib.len() > 0u64 { let _ = k.images.try_send(.Captured(move dib, o.kind == .Text)) }
+            if !scroll_zone.is_empty() {
+                r.l.say("Scrolling capture… press Esc to stop")
+                let _ = k.images.try_send(.Scroll(scroll_zone))
+            } else if dib.len() > 0u64 { let _ = k.images.try_send(.Captured(move dib, o.kind == .Text)) }
             // A copy of every screen was just freed.
             give_back_memory()
         }
@@ -597,7 +606,7 @@ fn Runtime.on_message(mut r: Runtime, k: Lanes, m: [u64; 6]) needs { std.sys.Fs,
         if what == 0x203u32 { r.on_mouse(0x201u32, l); return }
         if what == 0x20Au32 { r.on_wheel(w); return }
         if what == 0x2A3u32 { r.v.mouse_x = -1.0; r.v.mouse_y = -1.0; r.dirty = true; return }
-        if what == RELAYED + 0x0Fu32 { r.dirty = true; return }
+        if what == RELAYED + 0x0Fu32 { r.v.c.invalidate(); r.dirty = true; return }
         if what == RELAYED + 0x10u32 { r.l.hide(); return }
         if what == TOUCH_MESSAGE {
             r.dirty = true
@@ -721,7 +730,7 @@ fn Runtime.read_images(mut r: Runtime, k: Lanes) needs { std.sys.Fs, Sql } fails
 
 // ---- The threads ----
 
-fn serve_images(k: Lanes) needs { std.sys.Fs, Win, Uia } {
+fn serve_images(k: Lanes) needs { std.sys.Fs, Win, Desk, Uia } {
     loop {
         let job = try { k.images.recv()? } catch { _ => return }
         match move job {
@@ -730,8 +739,16 @@ fn serve_images(k: Lanes) needs { std.sys.Fs, Win, Uia } {
             .Keep(copied, source) => keep_image(k, move copied, source)
             // A capture whose text is wanted is not kept.
             .Captured(dib, reading) => captured_image(k, move dib, reading)
+            .Scroll(zone) => scroll_image(k, zone)
         }
     }
+}
+
+fn scroll_image(k: Lanes, zone: Zone) needs { Win, Desk, Uia } {
+    let dib = capture_scroll(zone)
+    if dib.len() == 0u64 { k.tell(.Status("Could not capture the scrolling area")); return }
+    captured_image(k, move dib, false)
+    give_back_memory()
 }
 
 fn preview_image(file: str) -> Preview needs { std.sys.Fs } {
@@ -858,6 +875,6 @@ fn Runtime.live(mut r: Runtime, k: Lanes, activated: u64) needs { std.sys.Fs, st
         let blinking = r.shown && r.focused && r.blinks < 20u32
         let why = Win.wait_input(1u32, handles, if blinking { r.blink_ms } else { 4294967295u32 }, 0x4FFu32, 4u32)
         if why == 0u32 { r.activate() }
-        if why == 258u32 { r.blinks += 1u32; r.v.caret_on = !r.v.caret_on; if r.blinks == 20u32 { r.v.caret_on = true }; r.dirty = true }
+        if why == 258u32 { r.blinks += 1u32; r.v.caret_on = !r.v.caret_on; if r.blinks == 20u32 { r.v.caret_on = true }; r.v.toggle_caret(r.window) }
     }
 }

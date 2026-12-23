@@ -27,7 +27,8 @@ pub const KEY: Style = Style { face: MEDIUM, size: 11.0, line: 14.0 }
 @derive(Copy) pub struct Glyph { width: i32, height: i32, left: i32, top: i32, at: u64, advance: f32 }
 
 pub struct Fonts {
-    tables: Vec<Tables>
+    faces: Vec<Vec<u8>> = []
+    tables: Vec<Tables> = []
     glyphs: Map<u64, Glyph> = Map.new()
     /// How strongly each pixel of the cached glyphs is painted, one after the other.
     masks: Vec<u8> = []
@@ -77,12 +78,37 @@ fn tables_of(d: [u8]) -> Tables {
     Tables { cmap: cmap + u32_at(d, cmap + 8u64), glyf: table(d, "glyf"), loca: table(d, "loca"), hmtx: table(d, "hmtx"), metrics: u16_at(d, table(d, "hhea") + 34u64), kern, lookups, kerns, liga }
 }
 
-pub fn Fonts.new() -> Fonts { Fonts { tables: [tables_of(GEIST_REGULAR), tables_of(GEIST_MEDIUM), tables_of(GEIST_MONO)] } }
+fn unpack_face(data: [u8], expected: u64) -> Vec<u8> {
+    try { std.compress.deflate.inflate_raw(data, expected)? } catch { _ => [] }
+}
+
+test "font: embedded Geist faces decompress cleanly" {
+    let f = Fonts.new()
+    f.ready()
+    assert f.faces.len() == 3u64
+    assert f.faces[0].len() == GEIST_REGULAR_LEN
+    assert f.faces[1].len() == GEIST_MEDIUM_LEN
+    assert f.faces[2].len() == GEIST_MONO_LEN
+    assert f.glyph_of(REGULAR, 65u32) > 0u32
+}
+
+pub fn geist_medium_bytes() -> Vec<u8> { unpack_face(GEIST_MEDIUM_Z, GEIST_MEDIUM_LEN) }
+
+pub fn Fonts.new() -> Fonts { Fonts {} }
+
+pub fn Fonts.ready(mut f: Fonts) {
+    if f.faces.len() > 0u64 { return }
+    let r = unpack_face(GEIST_REGULAR_Z, GEIST_REGULAR_LEN)
+    let m = unpack_face(GEIST_MEDIUM_Z, GEIST_MEDIUM_LEN)
+    let o = unpack_face(GEIST_MONO_Z, GEIST_MONO_LEN)
+    f.tables = [tables_of(r.view_of()), tables_of(m.view_of()), tables_of(o.view_of())]
+    f.faces = [move r, move m, move o]
+}
 
 /// The glyph of a character, or zero when the font lacks it.
 pub fn Fonts.glyph_of(f: Fonts, face: u32, c: u32) -> u32 {
-    let at = f.tables[face.to_u64()].cmap
-    match face { 0u32 => glyph_in(GEIST_REGULAR, at, c), 1u32 => glyph_in(GEIST_MEDIUM, at, c), _ => glyph_in(GEIST_MONO, at, c) }
+    let i = face.to_u64()
+    glyph_in(f.faces[i].view_of(), f.tables[i].cmap, c)
 }
 
 fn glyph_in(d: [u8], at: u64, c: u32) -> u32 {
@@ -110,10 +136,10 @@ fn glyph_in(d: [u8], at: u64, c: u32) -> u32 {
 
 /// In thousandths of the size.
 pub fn Fonts.advance(f: Fonts, face: u32, glyph: u32) -> i32 {
-    let t = f.tables[face.to_u64()]
+    let fi = face.to_u64()
+    let t = f.tables[fi]
     let i = std.num.min(glyph.to_u64(), t.metrics - 1u64)
-    let at = t.hmtx + i * 4u64
-    match face { 0u32 => u16_at(GEIST_REGULAR, at), 1u32 => u16_at(GEIST_MEDIUM, at), _ => u16_at(GEIST_MONO, at) }.to_i32()
+    u16_at(f.faces[fi].view_of(), t.hmtx + i * 4u64).to_i32()
 }
 
 /// Position of a glyph in a coverage table.
@@ -209,7 +235,7 @@ fn Fonts.kern(mut f: Fonts, face: u32, left: u32, right: u32) -> i32 {
     if t.kerns == 0u64 || left == 0u32 || right == 0u32 { return 0i32 }
     let key = (face.to_u64() << 32u64) | (left.to_u64() << 16u64) | right.to_u64()
     if f.kerning.lookup(key) is .Some(known) { return known }
-    let found: i32 = match face { 0u32 => kern_in(GEIST_REGULAR, t, left, right), 1u32 => kern_in(GEIST_MEDIUM, t, left, right), _ => kern_in(GEIST_MONO, t, left, right) }
+    let found: i32 = kern_in(f.faces[face.to_u64()].view_of(), t, left, right)
     f.kerning.insert(key, found)
     found
 }
@@ -392,7 +418,7 @@ fn Fonts.raster(mut f: Fonts, face: u32, glyph: u32, size: f32, quarter: u32) ->
     let key = (1u64 << 60u64) | (face.to_u64() << 56u64) | (quarter.to_u64() << 52u64) | ((size * 16.0).to_u64() << 32u64) | glyph.to_u64()
     if f.glyphs.lookup(key) is .Some(known) { return known }
     let t = f.tables[face.to_u64()]
-    let made = match face { 0u32 => raster_in(GEIST_REGULAR, t, glyph, size, quarter, mut f.area, mut f.masks), 1u32 => raster_in(GEIST_MEDIUM, t, glyph, size, quarter, mut f.area, mut f.masks), _ => raster_in(GEIST_MONO, t, glyph, size, quarter, mut f.area, mut f.masks) }
+    let made = raster_in(f.faces[face.to_u64()].view_of(), t, glyph, size, quarter, mut f.area, mut f.masks)
     f.glyphs.insert(key, made)
     made
 }
@@ -468,7 +494,7 @@ fn is_invisible(c: u32) -> bool { c < 32u32 || (c >= 8203u32 && c <= 8207u32) ||
 
 /// The glyph of the characters at `at` that the font draws joined, such as `->`, and where they end.
 fn Fonts.joined(f: Fonts, face: u32, text: str, at: u64, glyph: u32) -> Option<(u32, u64)> {
-    match face { 0u32 => joined_in(GEIST_REGULAR, f, face, text, at, glyph), 1u32 => joined_in(GEIST_MEDIUM, f, face, text, at, glyph), _ => joined_in(GEIST_MONO, f, face, text, at, glyph) }
+    joined_in(f.faces[face.to_u64()].view_of(), f, face, text, at, glyph)
 }
 
 fn joined_in(d: [u8], f: Fonts, face: u32, text: str, at: u64, glyph: u32) -> Option<(u32, u64)> {

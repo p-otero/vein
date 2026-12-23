@@ -201,15 +201,19 @@ pub fn capture_picture(shot: Shot, s: Session) -> Vec<u8> needs { Win } {
         c = Sheet { area: whole, clip: whole, px: move px }
         c.write_note(note, Zone { left: whole.left, top: z.bottom, right: whole.right, bottom: whole.bottom }, false)
     }
-    let w = c.area.width().to_u64()
-    let h = c.area.height().to_u64()
+    bgrx_to_dib(c.area.width().to_u64(), c.area.height().to_u64(), c.px.view_of())
+}
+
+/// Convert top-down 32-bit BGRX pixels into a bottom-up 32-bit `CF_DIB` block.
+pub fn bgrx_to_dib(w: u64, h: u64, px: [u32]) -> Vec<u8> {
+    if w == 0u64 || h == 0u64 || px.len() < w * h { return [] }
     let out: Vec<u8> = Vec.with_capacity(40u64 + w * h * 4u64)
     let head: [u32; 10] = [40u32, w.to_u32(), h.to_u32(), 2097153u32, 0u32, (w * h * 4u64).to_u32(), 0u32, 0u32, 0u32, 0u32]
     for v in head { for shift in [0u32, 8u32, 16u32, 24u32] { out.push(((v >> shift) & 255u32).to_u8()) } }
     // Rows go bottom first: some applications do not read the other order.
     for y in 0u64..h {
         let row = (h - 1u64 - y) * w
-        for x in 0u64..w { let v = c.px[row + x]; out.push((v & 255u32).to_u8()); out.push(((v >> 8u32) & 255u32).to_u8()); out.push(((v >> 16u32) & 255u32).to_u8()); out.push(0u8) }
+        for x in 0u64..w { let v = px[row + x]; out.push((v & 255u32).to_u8()); out.push(((v >> 8u32) & 255u32).to_u8()); out.push(((v >> 16u32) & 255u32).to_u8()); out.push(0u8) }
     }
     out
 }

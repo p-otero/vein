@@ -63,9 +63,20 @@ pub fn centre(h: u64) -> (f32, i32, i32) needs { Win } {
 }
 
 /// Copy the pixels to the window.
-pub fn present(h: u64, c: Canvas) needs { Win } {
+pub fn present(h: u64, c: Canvas) needs { Win } { present_rect(h, c, 0i32, 0i32, c.width, c.height) }
+
+/// Copy only the pixel rectangle `[x0, y0, x1, y1)` to the window.
+pub fn present_rect(h: u64, c: Canvas, x0: i32, y0: i32, x1: i32, y1: i32) needs { Win } {
+    let lx = std.num.max(x0, 0i32)
+    let ty = std.num.max(y0, 0i32)
+    let rx = std.num.min(x1, c.width)
+    let by = std.num.min(y1, c.height)
+    if rx <= lx || by <= ty || c.px.len() == 0u64 { return }
+    let band = by - ty
+    let start = (ty * c.width).to_u64()
+    let end = (by * c.width).to_u64()
     let d = Win.screen_dc(h)
-    let _ = Win.put_pixels(d, 0i32, 0i32, c.width.to_u32(), c.height.to_u32(), 0i32, 0i32, 0u32, c.height.to_u32(), c.px.view_of(), image_header(c.width, c.height), 0u32)
+    let _ = Win.put_pixels(d, lx, ty, (rx - lx).to_u32(), band.to_u32(), lx, 0i32, 0u32, band.to_u32(), c.px.view_of()[start..end], image_header(c.width, band), 0u32)
     let _ = Win.release_dc(h, d)
 }
 

@@ -46,7 +46,7 @@ fn show_ask(a: Ask) -> str {
 
 test "launcher: root search ranks commands, applications and the web" {
     let l = sample_launcher()
-    assert l.root[0u64].id == "calc" && l.root.len() == 9u64
+    assert l.root[0u64].id == "calc" && l.root.len() == 10u64
     l.type_text("clip")
     assert l.root[0u64].id == "clipboard-history" && l.root[l.root.len() - 1u64].kind == .WebPage
     l.type_text("vsc")

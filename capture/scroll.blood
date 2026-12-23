@@ -1,0 +1,307 @@
+/// Scrolling screenshot: scrolls a chosen region step by step, stitches the newly revealed rows
+/// while ignoring moving scrollbars and keeping sticky headers and footers only once.
+namespace vein
+
+const SCROLL_MAX_FRAMES: u32 = 30u32
+const SCROLL_MAX_HEIGHT: u64 = 24000u64
+const SCROLL_STEP_DELTA: u32 = 4294966936u32 // -360 (3 wheel notches down)
+const SCROLL_SETTLE_MS: u32 = 220u32
+
+/// Copy a single screen rectangle as top-down 32-bit BGRX pixels.
+pub fn shot_zone(z: Zone) -> Vec<u32> needs { Win, Desk } {
+    if z.is_empty() { return [] }
+    let w = z.width()
+    let h = z.height()
+    let out: Vec<u32> = []
+    let screen = Win.screen_dc(0u64)
+    let d = Win.memory_dc(screen)
+    let b = Win.bitmap(screen, w, h)
+    let old = Win.select(d, b)
+    let done = Desk.copy_pixels(d, 0i32, 0i32, w, h, screen, z.left, z.top, 0x40CC0020u32) != 0i32
+    let _ = Win.select(d, old)
+    if done && b != 0u64 {
+        out = Vec.filled(w.to_u64() * h.to_u64(), 0u32)
+        let info = image_header(w, h)
+        let _ = Win.bitmap_bits(d, b, 0u32, h.to_u32(), mut out.view_of_mut(), mut info, 0u32)
+    }
+    let _ = Win.delete_object(b)
+    let _ = Win.delete_dc(d)
+    let _ = Win.release_dc(0u64, screen)
+    out
+}
+
+fn channel_diff(a: u32, b: u32) -> u64 {
+    let dr = (a & 255u32).to_i64() - (b & 255u32).to_i64()
+    let dg = ((a >> 8u32) & 255u32).to_i64() - ((b >> 8u32) & 255u32).to_i64()
+    let db = ((a >> 16u32) & 255u32).to_i64() - ((b >> 16u32) & 255u32).to_i64()
+    ((if dr < 0i64 { -dr } else { dr }) + (if dg < 0i64 { -dg } else { dg }) + (if db < 0i64 { -db } else { db })).to_u64()
+}
+
+/// Average per-channel RGB difference (0..255) between row `ay` of `a` and row `by` of `b`.
+fn row_diff(a: [u32], ay: u64, b: [u32], by: u64, w: u64, x0: u64, x1: u64, step: u64) -> u64 {
+    if x1 <= x0 { return 0u64 }
+    let ra = ay * w
+    let rb = by * w
+    let sum: u64 = 0u64
+    let count: u64 = 0u64
+    let x = x0
+    while x < x1 {
+        sum += channel_diff(a[ra + x], b[rb + x])
+        count += 1u64
+        x += step
+    }
+    if count == 0u64 { 0u64 } else { sum / (count * 3u64) }
+}
+
+/// Horizontal slice to compare, skipping a narrow left edge and any scrollbar on the right.
+fn match_bounds(w: u64) -> (u64, u64) {
+    let x0 = std.num.min(4u64, w / 8u64)
+    let x1 = if w > 32u64 { w - 24u64 } else { w }
+    (x0, x1)
+}
+
+/// Detect unchanged top and bottom margins (sticky header/footer) between two consecutive frames.
+/// Returns `(h, 0)` if the entire interior is unchanged.
+pub fn sticky_margins(a: [u32], b: [u32], w: u64, h: u64) -> (u64, u64) {
+    let (x0, x1) = match_bounds(w)
+    let top: u64 = 0u64
+    while top < h && row_diff(a, top, b, top, w, x0, x1, 2u64) <= 2u64 { top += 1u64 }
+    if top >= h { return (h, 0u64) }
+    let bot: u64 = 0u64
+    while bot < h - top && row_diff(a, h - 1u64 - bot, b, h - 1u64 - bot, w, x0, x1, 2u64) <= 2u64 { bot += 1u64 }
+    let cap = h / 3u64
+    (std.num.min(top, cap), std.num.min(bot, cap))
+}
+
+/// Vertical contrast of a strip in `frame`: avoids picking blank solid whitespace as the match probe.
+fn strip_contrast(frame: [u32], y0: u64, strip_h: u64, w: u64, x0: u64, x1: u64) -> u64 {
+    let total: u64 = 0u64
+    for r in 1u64..strip_h { total += row_diff(frame, y0 + r - 1u64, frame, y0 + r, w, x0, x1, 4u64) }
+    total
+}
+
+fn strip_error(prev: [u32], next: [u32], probe_y: u64, dy: u64, strip_h: u64, w: u64, x0: u64, x1: u64, rstep: u64, cstep: u64) -> u64 {
+    let sum: u64 = 0u64
+    let rows: u64 = 0u64
+    let r: u64 = 0u64
+    while r < strip_h {
+        sum += row_diff(prev, probe_y + r, next, probe_y - dy + r, w, x0, x1, cstep)
+        rows += 1u64
+        r += rstep
+    }
+    if rows == 0u64 { 255u64 } else { sum / rows }
+}
+
+/// Estimate how many pixels `next` scrolled down relative to `prev` inside `[top, h - bot)`.
+pub fn find_scroll_shift(prev: [u32], next: [u32], w: u64, h: u64, top: u64, bot: u64) -> Option<u64> {
+    if top + bot + 16u64 >= h { return .None }
+    let (x0, x1) = match_bounds(w)
+    let inner_bot = h - bot
+    let inner_h = inner_bot - top
+    let strip_h = std.num.min(40u64, std.num.max(inner_h / 4u64, 8u64))
+    if inner_h <= strip_h + 2u64 { return .None }
+
+    // Prefer a probe near the bottom to maximise detectable scroll distance; only step upward
+    // if the bottom strip is nearly uniform (e.g. blank padding or margin).
+    let c0 = inner_bot - strip_h
+    let c1 = if c0 > top + inner_h / 6u64 { c0 - inner_h / 6u64 } else { c0 }
+    let c2 = top + (inner_h - strip_h) / 2u64
+    let probe_y = c0
+    let best_c = strip_contrast(prev, c0, strip_h, w, x0, x1)
+    if best_c < 20u64 {
+        let k1 = strip_contrast(prev, c1, strip_h, w, x0, x1)
+        if k1 > best_c { probe_y = c1; best_c = k1 }
+        if best_c < 20u64 {
+            let k2 = strip_contrast(prev, c2, strip_h, w, x0, x1)
+            if k2 > best_c { probe_y = c2 }
+        }
+    }
+
+    let max_dy = probe_y - top
+    if max_dy == 0u64 { return .None }
+
+    let best_dy: u64 = 0u64
+    let best_err: u64 = 999999u64
+    for dy in 1u64..max_dy + 1u64 {
+        let err = strip_error(prev, next, probe_y, dy, strip_h, w, x0, x1, 2u64, 4u64)
+        if err < best_err { best_err = err; best_dy = dy }
+    }
+    if best_dy == 0u64 || best_err > 14u64 { return .None }
+    let fine = strip_error(prev, next, probe_y, best_dy, strip_h, w, x0, x1, 1u64, 1u64)
+    if fine <= 10u64 { .Some(best_dy) } else { .None }
+}
+
+/// Incrementally stitches scrolled frames into one tall BGRX image.
+pub struct Stitcher {
+    w: u64
+    h: u64
+    out: Vec<u32>
+    last: Vec<u32>
+    sticky_top: u64 = 0u64
+    sticky_bot: u64 = 0u64
+    frames: u32 = 1u32
+}
+
+pub fn Stitcher.start(w: u64, h: u64, move first: Vec<u32>) -> Stitcher {
+    let out = first.clone()
+    Stitcher { w, h, out: move out, last: move first }
+}
+
+/// Append the newly revealed rows of `next`. Returns `false` when scrolling stopped or cannot match.
+pub fn Stitcher.add(mut st: Stitcher, move next: Vec<u32>) -> bool {
+    if next.len() != st.w * st.h { return false }
+    let (mtop, mbot) = sticky_margins(st.last.view_of(), next.view_of(), st.w, st.h)
+    if mtop >= st.h { return false }
+    if st.frames == 1u32 {
+        st.sticky_top = mtop
+        st.sticky_bot = mbot
+        // Hold back the sticky footer from frame 1 so it is appended only once at the very bottom.
+        if st.sticky_bot > 0u64 { st.out.truncate((st.h - st.sticky_bot) * st.w) }
+    }
+    let .Some(dy) = find_scroll_shift(st.last.view_of(), next.view_of(), st.w, st.h, st.sticky_top, st.sticky_bot) else { return false }
+    let cur_h = st.out.len() / st.w
+    if cur_h + dy + st.sticky_bot > SCROLL_MAX_HEIGHT || (cur_h + dy + st.sticky_bot) * st.w > MAX_PIXELS { return false }
+    let inner_bot = st.h - st.sticky_bot
+    let start_row = inner_bot - dy
+    for y in start_row..inner_bot {
+        let base = y * st.w
+        for x in 0u64..st.w { st.out.push(next[base + x]) }
+    }
+    st.last = move next
+    st.frames += 1u32
+    true
+}
+
+/// Finalise the stitched image, restoring any sticky footer once at the bottom.
+pub fn Stitcher.finish(mut st: Stitcher) -> (u64, u64, Vec<u32>) {
+    if st.sticky_bot > 0u64 && st.frames > 1u32 {
+        for y in st.h - st.sticky_bot..st.h {
+            let base = y * st.w
+            for x in 0u64..st.w { st.out.push(st.last[base + x]) }
+        }
+    }
+    let h = if st.w > 0u64 { st.out.len() / st.w } else { 0u64 }
+    (st.w, h, std.mem.take(mut st.out))
+}
+
+/// Send one vertical mouse wheel step down at the current cursor position.
+fn send_wheel_down() needs { Win } {
+    let input: [u64; 5] = [0u64, 0u64, SCROLL_STEP_DELTA.to_u64() | (0x0800u64 << 32u32), 0u64, 0u64]
+    let _ = Win.press_keys(1u32, input, 40i32)
+}
+
+fn escape_pressed() -> bool needs { Win } { let st = Win.async_key(27i32); st < 0i16 || (st & 1i16) != 0i16 }
+
+/// Perform a scrolling capture of `z` on the live desktop and return a 32-bit `CF_DIB`.
+pub fn capture_scroll(z: Zone) -> Vec<u8> needs { Win, Desk } {
+    if z.is_empty() { return [] }
+    let _ = Desk.compose()
+    let _ = Desk.compose()
+    Win.pause(60u32)
+    let first = shot_zone(z)
+    if first.len() == 0u64 { return [] }
+    let w = z.width().to_u64()
+    let h = z.height().to_u64()
+    let saved_pos: [i32; 2] = [0i32, 0i32]
+    let had_pos = Win.cursor_place(mut saved_pos) != 0i32
+    // Clear any latched Escape state before the loop begins.
+    let _ = Win.async_key(27i32)
+    let cx = z.left + z.width() / 2i32
+    let cy = z.top + z.height() / 2i32
+    let _ = Win.move_cursor(cx, cy)
+
+    let st = Stitcher.start(w, h, move first)
+    let retries: u32 = 0u32
+    for _ in 1u32..SCROLL_MAX_FRAMES {
+        if escape_pressed() { break }
+        let _ = Win.move_cursor(cx, cy)
+        send_wheel_down()
+        Win.pause(SCROLL_SETTLE_MS)
+        if escape_pressed() { break }
+        let next = shot_zone(z)
+        if next.len() == 0u64 { break }
+        if st.add(move next) { retries = 0u32 }
+        else if retries == 0u32 {
+            // Give smooth-scrolling or lazy-painted pages one extra moment to settle.
+            Win.pause(180u32)
+            let retry = shot_zone(z)
+            if retry.len() == 0u64 || !st.add(move retry) { break }
+            retries = 1u32
+        } else { break }
+    }
+    if had_pos { let _ = Win.move_cursor(saved_pos[0], saved_pos[1]) }
+    let (fw, fh, pixels) = st.finish()
+    bgrx_to_dib(fw, fh, pixels.view_of())
+}
+
+// ---- Unit tests for scroll stitching ----
+
+fn make_doc(w: u64, total_h: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(w * total_h)
+    for y in 0u64..total_h {
+        let band = (y / 14u64) * 37u64
+        for x in 0u64..w {
+            let v = if ((y + band) % 7u64 == 0u64) || ((x + y * 3u64) % 19u64 == 0u64) {
+                (((y * 13u64 + x * 5u64) & 255u64) << 16u64) | (((y * 7u64 + band) & 255u64) << 8u64) | ((x * 11u64 + y) & 255u64)
+            } else { 0x18181Bu64 }
+            out.push(v.to_u32())
+        }
+    }
+    out
+}
+
+fn slice_view(doc: [u32], w: u64, y0: u64, h: u64, head_h: u64, foot_h: u64, thumb_y: u64) -> Vec<u32> {
+    let frame: Vec<u32> = Vec.with_capacity(w * h)
+    for y in 0u64..h {
+        for x in 0u64..w {
+            if y < head_h { frame.push(0x202026u32) }
+            else if y >= h - foot_h { frame.push(0x262020u32) }
+            else if x >= w - 12u64 && y >= thumb_y && y < thumb_y + 20u64 { frame.push(0xAAAAAAu32) }
+            else { frame.push(doc[(y0 + (y - head_h)) * w + x]) }
+        }
+    }
+    frame
+}
+
+test "scroll: stitches multiple scrolled frames to exact height and pixels" {
+    let w = 120u64
+    let h = 100u64
+    let doc = make_doc(w, 260u64)
+    let f0 = slice_view(doc.view_of(), w, 0u64, h, 0u64, 0u64, 0u64)
+    let f1 = slice_view(doc.view_of(), w, 45u64, h, 0u64, 0u64, 25u64)
+    let f2 = slice_view(doc.view_of(), w, 90u64, h, 0u64, 0u64, 50u64)
+    let f3 = slice_view(doc.view_of(), w, 120u64, h, 0u64, 0u64, 70u64)
+    let st = Stitcher.start(w, h, move f0)
+    assert st.add(move f1)
+    assert st.add(move f2)
+    assert st.add(move f3)
+    // Repeating the last frame signals bottom reached.
+    let f3_again = slice_view(doc.view_of(), w, 120u64, h, 0u64, 0u64, 70u64)
+    assert !st.add(move f3_again)
+    let (fw, fh, px) = st.finish()
+    assert fw == w && fh == 220u64
+    assert px[0u64 * w + 10u64] == doc[0u64 * w + 10u64]
+    assert px[219u64 * w + 10u64] == doc[219u64 * w + 10u64]
+}
+
+test "scroll: preserves sticky header once and sticky footer once while ignoring moving scrollbar" {
+    let w = 120u64
+    let h = 120u64
+    let head = 16u64
+    let foot = 12u64
+    let inner = h - head - foot
+    let doc = make_doc(w, 260u64)
+    let f0 = slice_view(doc.view_of(), w, 0u64, h, head, foot, 18u64)
+    let f1 = slice_view(doc.view_of(), w, 40u64, h, head, foot, 42u64)
+    let f2 = slice_view(doc.view_of(), w, 80u64, h, head, foot, 66u64)
+    let st = Stitcher.start(w, h, move f0)
+    assert st.add(move f1)
+    assert st.add(move f2)
+    let (fw, fh, px) = st.finish()
+    // Expected height: head (16) + inner (92) + 40 + 40 + foot (12) = 200
+    assert fw == w && fh == head + inner + 80u64 + foot
+    // Header at top, footer at bottom, content stitched in the middle without repeating header.
+    assert px[0u64 * w + 10u64] == 0x202026u32
+    assert px[(fh - 1u64) * w + 10u64] == 0x262020u32
+    assert px[(head + inner + 10u64) * w + 10u64] == doc[(inner + 10u64) * w + 10u64]
+}

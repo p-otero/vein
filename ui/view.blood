@@ -42,6 +42,9 @@ pub struct Look {
     /// Where the caret is, for the window in which some languages compose letters.
     caret_x: f32 = 0.0
     caret_y: f32 = 0.0
+    /// Clipped pixel rect of the caret and the pixels behind it, so blinking avoids a full redraw.
+    caret_box: [i32; 4] = [0i32, 0i32, 0i32, 0i32]
+    caret_bg: Vec<u32> = []
     home: str = ""
 }
 
@@ -53,6 +56,7 @@ pub fn Look.draw(mut v: Look, mut l: Launcher) needs { Win } {
     v.hits.clear()
     v.c.said.clear()
     v.menu_said = 18446744073709551615u64
+    v.caret_box = [0i32, 0i32, 0i32, 0i32]
     v.c.clear(POPOVER)
     v.list = rect(0.0, 0.0, 0.0, 0.0)
     v.pane = rect(0.0, 0.0, 0.0, 0.0)
@@ -116,7 +120,44 @@ fn Look.search_bar(mut v: Look, l: Launcher) needs { Win } {
 fn Look.caret(mut v: Look, x: f32, y: f32, line: f32) {
     v.caret_x = x
     v.caret_y = y
-    if v.caret_on { v.c.fill(rect(x, y + 1.0, 1.5, line - 2.0), FOREGROUND) }
+    let r = rect(x, y + 1.0, 1.5, line - 2.0)
+    let x0 = std.num.max(v.c.snap(r.x), v.c.clip[0])
+    let x1 = std.num.min(v.c.snap(r.right()), v.c.clip[2])
+    let y0 = std.num.max(v.c.snap(r.y), v.c.clip[1])
+    let y1 = std.num.min(v.c.snap(r.bottom()), v.c.clip[3])
+    v.caret_bg.clear()
+    if x1 > x0 && y1 > y0 {
+        v.caret_box = [x0, y0, x1, y1]
+        let w = v.c.width.to_u64()
+        for py in y0..y1 {
+            let row = py.to_u64() * w
+            for px in x0..x1 { v.caret_bg.push(v.c.px[row + px.to_u64()]) }
+        }
+        if v.caret_on { v.c.fill(r, FOREGROUND) }
+    }
+}
+
+/// Flip only the saved caret pixels and blit that tiny rectangle instead of redrawing the window.
+pub fn Look.toggle_caret(mut v: Look, h: u64) needs { Win } {
+    let x0 = v.caret_box[0]
+    let y0 = v.caret_box[1]
+    let x1 = v.caret_box[2]
+    let y1 = v.caret_box[3]
+    if x1 <= x0 || y1 <= y0 || v.c.px.len() == 0u64 { return }
+    let w = v.c.width.to_u64()
+    let fg = FOREGROUND & 16777215u32
+    let k: u64 = 0u64
+    for py in y0..y1 {
+        let row = py.to_u64() * w
+        for px in x0..x1 {
+            if k < v.caret_bg.len() {
+                v.c.px[row + px.to_u64()] = if v.caret_on { fg } else { v.caret_bg[k] }
+                k += 1u64
+            }
+        }
+    }
+    v.c.rehash_rows(y0, y1)
+    present_rect(h, v.c, x0, y0, x1, y1)
 }
 
 /// Where a byte of the text is, in pixels.
@@ -268,7 +309,7 @@ fn Look.root(mut v: Look, mut l: Launcher) needs { Win } {
 }
 
 fn command_icon(c: CommandId) -> Icon {
-    match c { .AnnotateArea => .Pencil, .CaptureArea => .Crop, .CaptureText => .ScanText, .ClipboardHistory => .ClipboardList, .SearchFiles => .FileSearch, .Settings => .Settings, .Snippets => .TextQuote }
+    match c { .AnnotateArea => .Pencil, .CaptureArea => .Crop, .CaptureScroll => .ArrowDown, .CaptureText => .ScanText, .ClipboardHistory => .ClipboardList, .SearchFiles => .FileSearch, .Settings => .Settings, .Snippets => .TextQuote }
 }
 
 fn Look.root_icon(mut v: Look, l: Launcher, item: RootItem, x: f32, y: f32) needs { Win } {
