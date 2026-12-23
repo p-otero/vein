@@ -118,8 +118,9 @@ jobs:
           set -euo pipefail
           curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" -o blood.tar.gz
           mkdir -p blood-linux
-          tar -xzf blood.tar.gz -C blood-linux --strip-components=1
-          export PATH="$PWD/blood-linux/bin:$PATH"
+          tar -xzf blood.tar.gz -C blood-linux
+          chmod +x blood-linux/blood
+          export PATH="$PWD/blood-linux:$PATH"
           git clone --depth 1 --branch "v${BLOOD_VERSION}" https://github.com/anomalyco/blood.git blood-src
           cd blood-src
           blood load .
