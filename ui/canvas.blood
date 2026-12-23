@@ -379,10 +379,7 @@ pub fn Canvas.icon(mut c: Canvas, icon: Icon, x: f32, y: f32, size: f32, colour:
 
 fn Canvas.draw_icon(mut c: Canvas, icon: Icon, side: i32, key: u64) -> Glyph {
     let at = c.fonts.masks.len()
-    let n = side.to_u64()
-    let image: Option<svg.Surface> = try { .Some(svg.render(std.bytes.of_str(icon_svg(icon)).view_of(), n, n)?) } catch { _ => .None }
-    if move image is .Some(s) { for i in 0u64..n * n { c.fonts.masks.push(s.pixels[i * 4u64 + 3u64]) } }
-    else { for _ in 0u64..n * n { c.fonts.masks.push(0u8) } }
+    draw_strokes(icon_strokes(icon), side, mut c.fonts.masks)
     let made = Glyph { width: side, height: side, left: 0i32, top: 0i32, at, advance: 0.0 }
     c.icons.insert(key, made)
     made

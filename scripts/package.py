@@ -8,7 +8,10 @@ import sys, struct, shutil, ctypes as C
 from ctypes import wintypes as W
 
 ent, sal, ico_path = sys.argv[1:4]
-version = sys.argv[4] if len(sys.argv) > 4 else '0.1.0'
+version = sys.argv[4] if len(sys.argv) > 4 else '0.1.1'
+
+# A PC without the Visual C++ runtime could not start it.
+assert b'vcruntime140' not in open(ent, 'rb').read().lower(), 'the executable needs VCRUNTIME140.dll'
 
 shutil.copyfile(ent, sal)
 k = C.WinDLL('kernel32', use_last_error=True)

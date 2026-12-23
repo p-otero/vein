@@ -3,7 +3,7 @@
 /// It touches neither Windows nor the disk. What has to happen outside goes to `asks`, in order.
 namespace vein
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.1.1"
 const CLIP_LIMIT: u64 = 500u64
 const ROOT_LIMIT: u64 = 100u64
 const ICON_PREFETCH: u64 = 32u64

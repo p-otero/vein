@@ -31,6 +31,12 @@ pub struct Finder {
     priv run_now: Vec<i32> = []
     priv run_next: Vec<i32> = []
     priv offs: Vec<u64> = []
+    /// Where each letter of a word is, a list for each letter. What `gather` leaves for `sparse`.
+    priv spots: Vec<Vec<u64>> = []
+    priv slots: Vec<u8> = []
+    priv kind_table: Vec<u8> = []
+    priv row: Vec<u64> = []
+    priv row_next: Vec<u64> = []
 }
 
 // The kinds of character, in the order the rules compare them.
@@ -146,6 +152,16 @@ fn Finder.prepare(mut f: Finder, hay: str, plain: bool) {
     f.kinds.clear()
     let at: u64 = 0u64
     while at < hay.len() {
+        let b = hay.byte(at)
+        if b < 128u8 && b != 13u8 && (at + 1u64 == hay.len() || hay.byte(at + 1u64) < 128u8) {
+            let now = kind_of(b.to_u32())
+            f.chars.push(if now == UPPER { b.to_u32() + 32u32 } else { b.to_u32() })
+            f.bonus.push(bonus_of(before, now))
+            f.kinds.push(now)
+            before = now
+            at += 1u64
+            continue
+        }
         let next = std.text.next_grapheme(hay, at)
         for k in hay[at..next].chars() {
             let c: u32 = k
@@ -273,6 +289,119 @@ fn Finder.fuzzy(mut f: Finder, needle: [u32]) -> i32 {
     best
 }
 
+/// Which list the places of each character go to. Number 255 is for none.
+fn Finder.assign(mut f: Finder, needle: [u32]) {
+    if f.kind_table.len() == 0u64 { for c in 0u32..128u32 { f.kind_table.push(kind_of(c)) } }
+    f.slots.clear()
+    for _ in 0u64..256u64 { f.slots.push(255u8) }
+    let used: u64 = 0u64
+    for c in needle {
+        if c >= 128u32 || f.slots[c.to_u64()] != 255u8 { continue }
+        f.slots[c.to_u64()] = used.to_u8()
+        if c >= 97u32 && c <= 122u32 { f.slots[c.to_u64() - 32u64] = used.to_u8() }
+        used += 1u64
+    }
+    while f.spots.len() < used { f.spots.push([]) }
+    for i in 0u64..used { f.spots[i].clear() }
+}
+
+/// Note where the letters of an ASCII word are in a text, without its accents: `position * 65536
+/// + kind * 256 + points`. Returns how many characters the text has.
+fn Finder.gather(mut f: Finder, hay: str, needle: [u32]) -> u64 {
+    f.assign(needle)
+    let bytes = std.bytes.of_str(hay).view_of()
+    let n = bytes.len()
+    let count: u64 = 0u64
+    let last: u32 = 32u32
+    let i: u64 = 0u64
+    while i < n {
+        let c = bytes[i]
+        if c < 128u8 && (i + 1u64 == n || bytes[i + 1u64] < 128u8) {
+            if c == 10u8 && last == 13u32 { i += 1u64; last = 10u32; continue }
+            let s = f.slots[c.to_u64()]
+            if s != 255u8 {
+                let now = f.kind_table[c.to_u64()]
+                let before = if last < 128u32 { f.kind_table[last.to_u64()] } else { kind_of(last) }
+                f.spots[s.to_u64()].push((count << 16u64) | (now.to_u64() << 8u64) | bonus_of(before, now).to_u64())
+            }
+            last = c.to_u32()
+            count += 1u64
+            i += 1u64
+            continue
+        }
+        // A letter may go on in the characters after it only when they are not ASCII.
+        if c == 10u8 && last == 13u32 { i += 1u64; last = 10u32; continue }
+        let first = if c < 128u8 { c.to_u32() } else { hay.scalar_at(i) }
+        let same = lower_of(f.bare(first))
+        if same < 128u32 && f.slots[same.to_u64()] != 255u8 {
+            let now = kind_of(first)
+            f.spots[f.slots[same.to_u64()].to_u64()].push((count << 16u64) | (now.to_u64() << 8u64) | bonus_of(kind_of(last), now).to_u64())
+        }
+        last = first
+        count += 1u64
+        i = std.text.next_grapheme(hay, i)
+    }
+    count
+}
+
+/// The same result as `fuzzy`, looking only at the places where the letters are.
+fn Finder.sparse(mut f: Finder, needle: [u32]) -> i32 {
+    let m = needle.len()
+    f.offs.clear()
+    let from: u64 = 0u64
+    for c in needle {
+        let list: view Vec<u64> = f.spots[f.slots[c.to_u64()].to_u64()]
+        let low: u64 = 0u64
+        let high = list.len()
+        while low < high { let mid = (low + high) / 2u64; if (list[mid] >> 16u64) < from { low = mid + 1u64 } else { high = mid } }
+        if low == list.len() { return -1i32 }
+        f.offs.push(low)
+        from = (list[low] >> 16u64) + 1u64
+    }
+    let tail: view Vec<u64> = f.spots[f.slots[needle[m - 1u64].to_u64()].to_u64()]
+    let end = (tail[tail.len() - 1u64] >> 16u64) + 1u64
+    // Each place of the row: position, points so far and points of its run.
+    f.row.clear()
+    {
+        let list: view Vec<u64> = f.spots[f.slots[needle[0].to_u64()].to_u64()]
+        for i in f.offs[0u64]..list.len() {
+            let at = list[i] >> 16u64
+            if at >= end { break }
+            let b = list[i] & 255u64
+            f.row.push((at << 32u64) | ((b * 2u64 + 16u64) << 8u64) | b)
+        }
+    }
+    for r in 1u64..m {
+        f.row_next.clear()
+        let list: view Vec<u64> = f.spots[f.slots[needle[r].to_u64()].to_u64()]
+        let p: u64 = 0u64
+        let reach: i64 = 0i64
+        for i in f.offs[r]..list.len() {
+            let at = list[i] >> 16u64
+            if at >= end { break }
+            let b = (list[i] & 255u64).to_i64()
+            while p < f.row.len() && (f.row[p] >> 32u64) + 1u64 < at {
+                reach = std.num.max(reach, (f.row[p] >> 32u64).to_i64() + ((f.row[p] >> 8u64) & 16777215u64).to_i64())
+                p += 1u64
+            }
+            let skip = std.num.max(reach - at.to_i64() - 1i64, 0i64) + b
+            let points = skip
+            let run = b
+            if p < f.row.len() && (f.row[p] >> 32u64) + 1u64 == at {
+                let kept = std.num.max((f.row[p] & 255u64).to_i64(), 4i64)
+                if b >= 8i64 && b > kept { kept = b }
+                let joined = ((f.row[p] >> 8u64) & 16777215u64).to_i64() + std.num.max(kept, b)
+                if joined > skip { points = joined; run = kept }
+            }
+            f.row_next.push((at << 32u64) | ((points + 16i64).to_u64() << 8u64) | run.to_u64())
+        }
+        std.mem.swap(mut f.row, mut f.row_next)
+    }
+    let best: u64 = 0u64
+    for x in f.row { best = std.num.max(best, (x >> 8u64) & 16777215u64) }
+    best.to_i32()
+}
+
 fn Finder.score(mut f: Finder, a: Atom) -> i32 {
     let n = a.needle.len()
     if n == 1u64 && (a.kind == .Fuzzy || a.kind == .Substring) { return f.one(a.needle[0]) }
@@ -290,15 +419,52 @@ fn Finder.score(mut f: Finder, a: Atom) -> i32 {
     }
 }
 
+/// The same result as `one`. The first place looks at what is before it, and in a text that is
+/// not all ASCII the others look at the one found before.
+fn Finder.single(f: Finder, c: u32, ascii: bool) -> i32 {
+    let best: i32 = -1i32
+    let before: u8 = 255u8
+    for x in f.spots[f.slots[c.to_u64()].to_u64()] {
+        let b = (x & 255u64).to_u8()
+        let now = ((x >> 8u64) & 255u64).to_u8()
+        if !ascii && before != 255u8 { b = bonus_of(before, now) }
+        before = now
+        best = std.num.max(best, MATCH + b.to_i32() * 2i32)
+        if b >= 10u8 { break }
+    }
+    best
+}
+
 @derive(Eq, Ord, Copy) struct Found { less: i64, chars: u64, at: u64 }
+
+/// Whether `gather` can look for every word: ASCII letters, near each other and not left out.
+fn all_simple(atoms: [Atom]) -> bool {
+    for a in atoms {
+        if a.kind != .Fuzzy || a.inverse { return false }
+        for c in a.needle { if c >= 128u32 { return false } }
+    }
+    atoms.len() > 0u64
+}
 
 /// The positions of the texts that match, best first: more points, then shorter, then earlier.
 pub fn Finder.rank(mut f: Finder, query: str, hays: [str], limit: u64) -> Vec<u64> {
     let atoms = f.atoms(query)
     let found: Vec<Found> = []
+    let simple = all_simple(atoms.view_of())
     for i in 0u64..hays.len() {
         let points: i64 = 0i64
         let out = false
+        if simple {
+            let chars: u64 = 0u64
+            for a in atoms {
+                chars = f.gather(hays[i], a.needle.view_of())
+                let score: i32 = if a.needle.len() == 1u64 { f.single(a.needle[0], is_ascii(hays[i])) } else { f.sparse(a.needle.view_of()) }
+                if score < 0i32 { out = true; break }
+                points += score.to_i64()
+            }
+            if !out { found.push(Found { less: 0i64 - points, chars, at: i }) }
+            continue
+        }
         for a in atoms { if !a.inverse && !may_match(hays[i], a.needle.view_of()) { out = true; break } }
         if out { continue }
         let ready = false
@@ -324,4 +490,27 @@ test "finder: words of a text come before words after a slash, as in nucleo" {
     assert f.rank("^mem 67$$", hays, 0u64) == [1u64]
     assert f.rank("'ecto", hays, 2u64) == [3u64, 4u64]
     assert f.rank("zz", hays, 0u64).len() == 0u64
+}
+
+test "finder: looking only at the letters gives the same points as looking at everything" {
+    let pieces: [str; 16] = ["a", "b", "ca", "C", "A", " ", "/", "-", "_", "1", "é", "ñ", "\r\n", "abc", "a\u{301}", "."]
+    let words: [str; 8] = ["a", "ab", "abc", "ca", "aac", "1a", "cab", "bcaa"]
+    let seed: u64 = 7u64
+    let f = Finder {}
+    let matched: u64 = 0u64
+    for _ in 0u64..400u64 {
+        let text = ""
+        for _ in 0u64..24u64 { seed = (seed * 48271u64) % 2147483647u64; text = "${text}${pieces[(seed >> 8u64) % 16u64]}" }
+        for w in words {
+            let a = f.atoms(w)[0u64].clone()
+            f.prepare(text, a.plain)
+            let whole = f.score(a)
+            let length = f.chars.len()
+            assert f.gather(text, a.needle.view_of()) == length
+            let places: i32 = if a.needle.len() == 1u64 { f.single(a.needle[0], is_ascii(text)) } else { f.sparse(a.needle.view_of()) }
+            assert places == whole
+            if whole > 0i32 { matched += 1u64 }
+        }
+    }
+    assert matched > 1000u64
 }

@@ -1,0 +1,190 @@
+/// Draws icons: strokes two units wide with round ends, in a square of 24 units.
+///
+/// How much of a pixel is covered comes from how far its points are from the nearest stroke, which
+/// gives round ends and joins by itself.
+namespace vein
+
+const STEPS: i32 = 4i32
+const UNTOUCHED: f32 = 1.0e9
+
+/// Reads the numbers and letters of a path.
+struct Pen { text: str, at: u64 = 0u64 }
+
+fn Pen.skip(mut p: Pen) { while p.at < p.text.len() && (p.text.byte(p.at) == 32u8 || p.text.byte(p.at) == 44u8) { p.at += 1u64 } }
+
+fn Pen.number(mut p: Pen) -> f32 {
+    p.skip()
+    let minus = p.at < p.text.len() && p.text.byte(p.at) == 45u8
+    if minus { p.at += 1u64 }
+    let v: f32 = 0.0
+    let place: f32 = 0.0
+    while p.at < p.text.len() {
+        let c = p.text.byte(p.at)
+        if c == 46u8 && place == 0.0 { place = 1.0 }
+        else if c >= 48u8 && c <= 57u8 { v = v * 10.0 + (c - 48u8).to_f32(); place *= 10.0 }
+        else { break }
+        p.at += 1u64
+    }
+    if place > 1.0 { v /= place }
+    if minus { 0.0 - v } else { v }
+}
+
+/// The squared distance from each fine point to the nearest stroke, up to `reach`.
+struct Strokes { side: i32, scale: f32, reach: f32, near: Vec<f32> }
+
+fn Strokes.line(mut s: Strokes, x0: f32, y0: f32, x1: f32, y1: f32) {
+    let ax = x0 * s.scale - 0.5
+    let ay = y0 * s.scale - 0.5
+    let dx = (x1 - x0) * s.scale
+    let dy = (y1 - y0) * s.scale
+    let long = dx * dx + dy * dy
+    let left = std.num.max(std.f32.floor(std.f32.min(ax, ax + dx) - s.reach).to_i32(), 0i32)
+    let top = std.num.max(std.f32.floor(std.f32.min(ay, ay + dy) - s.reach).to_i32(), 0i32)
+    let right = std.num.min(std.f32.ceil(std.f32.max(ax, ax + dx) + s.reach).to_i32(), s.side - 1i32)
+    let bottom = std.num.min(std.f32.ceil(std.f32.max(ay, ay + dy) + s.reach).to_i32(), s.side - 1i32)
+    for y in top..bottom + 1i32 {
+        for x in left..right + 1i32 {
+            let px = x.to_f32() - ax
+            let py = y.to_f32() - ay
+            let t: f32 = if long > 0.0 { std.f32.clamp((px * dx + py * dy) / long, 0.0, 1.0) } else { 0.0 }
+            let ex = px - t * dx
+            let ey = py - t * dy
+            let i = (y * s.side + x).to_u64()
+            s.near[i] = std.f32.min(s.near[i], ex * ex + ey * ey)
+        }
+    }
+}
+
+fn Strokes.curve(mut s: Strokes, x0: f32, y0: f32, x1: f32, y1: f32, x2: f32, y2: f32, x3: f32, y3: f32) {
+    let px = x0
+    let py = y0
+    for i in 1u64..13u64 {
+        let t = i.to_f32() / 12.0
+        let u = 1.0 - t
+        let a = u * u * u
+        let b = 3.0 * u * u * t
+        let c = 3.0 * u * t * t
+        let d = t * t * t
+        let x = a * x0 + b * x1 + c * x2 + d * x3
+        let y = a * y0 + b * y1 + c * y2 + d * y3
+        s.line(px, py, x, y)
+        px = x
+        py = y
+    }
+}
+
+/// Part of a circle of radius `r` between two points. All the arcs of the icons are of circles.
+fn Strokes.arc(mut s: Strokes, x0: f32, y0: f32, radius: f32, large: bool, clockwise: bool, x1: f32, y1: f32) {
+    let hx = (x1 - x0) * 0.5
+    let hy = (y1 - y0) * 0.5
+    let half = std.f32.sqrt(hx * hx + hy * hy)
+    if half == 0.0 { return }
+    let r = std.f32.max(radius, half)
+    let away = std.f32.sqrt(std.f32.max(r * r - half * half, 0.0)) / half * (if large == clockwise { -1.0 } else { 1.0 })
+    let cx = x0 + hx - hy * away
+    let cy = y0 + hy + hx * away
+    let angle = 2.0 * std.f32.asin(std.f32.min(half / r, 1.0))
+    if large { angle = 6.2831855 - angle }
+    let steps = std.f32.ceil(angle * 5.0)
+    let turn = angle / steps * (if clockwise { 1.0 } else { -1.0 })
+    let sin = std.f32.sin(turn)
+    let cos = std.f32.cos(turn)
+    let vx = x0 - cx
+    let vy = y0 - cy
+    for _ in 0u64..steps.to_u64() {
+        let nx = vx * cos - vy * sin
+        let ny = vx * sin + vy * cos
+        s.line(cx + vx, cy + vy, cx + nx, cy + ny)
+        vx = nx
+        vy = ny
+    }
+}
+
+fn Strokes.path(mut s: Strokes, move text: str) {
+    let p = Pen { text: move text }
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    let from_x: f32 = 0.0
+    let from_y: f32 = 0.0
+    let order: u8 = 0u8
+    loop {
+        p.skip()
+        if p.at >= p.text.len() { return }
+        if p.text.byte(p.at) >= 65u8 { order = p.text.byte(p.at); p.at += 1u64 }
+        let small = order >= 97u8
+        let ox: f32 = if small { x } else { 0.0 }
+        let oy: f32 = if small { y } else { 0.0 }
+        let nx = x
+        let ny = y
+        match order | 32u8 {
+            // Move, and close.
+            109u8 => { x = ox + p.number(); y = oy + p.number(); from_x = x; from_y = y; order = if small { 108u8 } else { 76u8 }; continue }
+            122u8 => { s.line(x, y, from_x, from_y); x = from_x; y = from_y; continue }
+            // Lines: any, across and down.
+            108u8 => { nx = ox + p.number(); ny = oy + p.number(); s.line(x, y, nx, ny) }
+            104u8 => { nx = ox + p.number(); s.line(x, y, nx, ny) }
+            118u8 => { ny = oy + p.number(); s.line(x, y, nx, ny) }
+            99u8 => {
+                let ax = ox + p.number()
+                let ay = oy + p.number()
+                let bx = ox + p.number()
+                let by = oy + p.number()
+                nx = ox + p.number()
+                ny = oy + p.number()
+                s.curve(x, y, ax, ay, bx, by, nx, ny)
+            }
+            97u8 => {
+                let r = p.number()
+                p.number()
+                p.number()
+                let large = p.number() != 0.0
+                let clockwise = p.number() != 0.0
+                nx = ox + p.number()
+                ny = oy + p.number()
+                s.arc(x, y, r, large, clockwise, nx, ny)
+            }
+            _ => { return }
+        }
+        x = nx
+        y = ny
+    }
+}
+
+/// Adds the mask of an icon `side` pixels square.
+fn draw_strokes(move text: str, side: i32, mut masks: Vec<u8>) {
+    let fine = side * STEPS
+    let scale = fine.to_f32() / 24.0
+    let s = Strokes { side: fine, scale, reach: scale + 1.0, near: Vec.filled((fine * fine).to_u64(), UNTOUCHED) }
+    s.path(move text)
+    let inner = (scale - 0.5) * (scale - 0.5)
+    let outer = (scale + 0.5) * (scale + 0.5)
+    for y in 0i32..side {
+        for x in 0i32..side {
+            let sum: f32 = 0.0
+            for j in y * STEPS..(y + 1i32) * STEPS {
+                for i in x * STEPS..(x + 1i32) * STEPS {
+                    let far = s.near[(j * fine + i).to_u64()]
+                    if far < outer { sum += if far <= inner { 1.0 } else { scale - std.f32.sqrt(far) + 0.5 } }
+                }
+            }
+            masks.push((sum * 255.0 / (STEPS * STEPS).to_f32() + 0.5).to_u8())
+        }
+    }
+}
+
+test "strokes: a line has round ends and an arc goes the right way" {
+    let m: Vec<u8> = []
+    draw_strokes("M4 12h16", 24i32, mut m)
+    assert m[12u64 * 24u64 + 12u64] == 255u8
+    assert m[11u64 * 24u64 + 12u64] == 255u8
+    assert m[13u64 * 24u64 + 12u64] == 0u8
+    assert m[12u64 * 24u64 + 3u64] > 100u8 && m[12u64 * 24u64 + 3u64] < 255u8
+    m.clear()
+    // The upper half of a circle, then the same one as numbers without spaces.
+    draw_strokes("M4 12a8 8 0 0 1 16 0", 24i32, mut m)
+    assert m[4u64 * 24u64 + 12u64] == 255u8
+    assert m[20u64 * 24u64 + 12u64] == 0u8
+    let same: Vec<u8> = []
+    draw_strokes("M4 12a8 8 0 0 1 8-8 8 8 0 0 1 8 8", 24i32, mut same)
+    for i in 0u64..m.len() { assert std.num.max(m[i], same[i]) - std.num.min(m[i], same[i]) < 6u8 }
+}
