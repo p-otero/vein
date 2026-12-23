@@ -1,0 +1,701 @@
+/// What the launcher window shows. It reads the state and paints it, and leaves a list of the
+/// places that can be clicked, which is also what screen readers get.
+namespace vein
+
+pub const WIDTH: f32 = 780.0
+pub const HEIGHT: f32 = 500.0
+const LIST_WIDTH: f32 = 312.0
+const ROW: f32 = 32.0
+const TALL_ROW: f32 = 36.0
+const HEADING: f32 = 28.0
+const FOOTER: f32 = 459.0
+const PREVIEW_CHARS: i64 = 20000i64
+
+@derive(Copy, Eq) pub enum Act { None, Row(u64), Action(u64), Filter(u64), Actions, SaveDraft, NewSnippet, Download, Query, Draft }
+@derive(Copy, Eq) pub enum Role { Button, Option, Menu, MenuItem, Edit, Status, Text }
+
+pub struct Hit { r: Rect, act: Act, role: Role, label: str, on: bool = false }
+
+/// The window: its pixels, where things ended up, and where the mouse is.
+pub struct Look {
+    c: Canvas
+    hits: Vec<Hit> = []
+    /// How many texts were written before the menu, and what assistive programs know already.
+    menu_said: u64 = 0u64
+    told: str = ""
+    told_name: str = ""
+    told_status: str = ""
+    mouse_x: f32 = -1.0
+    mouse_y: f32 = -1.0
+    caret_on: bool = true
+    /// Area of the list and of the preview, and how much there is in each one.
+    list: Rect = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    list_height: f32 = 0.0
+    pane: Rect = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    pane_height: f32 = 0.0
+    /// Lines of the text in the preview, which only change with it.
+    wrapped_for: str = ""
+    wrapped: Vec<Line> = []
+    draft_lines: Vec<Line> = []
+    query_scroll: f32 = 0.0
+    query_x: f32 = 42.0
+    /// Where the caret is, for the window in which some languages compose letters.
+    caret_x: f32 = 0.0
+    caret_y: f32 = 0.0
+    home: str = ""
+}
+
+fn Look.over(v: Look, r: Rect) -> bool { r.has(v.mouse_x, v.mouse_y) }
+
+fn Look.hit(mut v: Look, r: Rect, act: Act, role: Role, label: str, on: bool) { v.hits.push(Hit { r, act, role, label: label.clone(), on }) }
+
+pub fn Look.draw(mut v: Look, mut l: Launcher) needs { Win } {
+    v.hits.clear()
+    v.c.said.clear()
+    v.menu_said = 18446744073709551615u64
+    v.c.clear(POPOVER)
+    v.list = rect(0.0, 0.0, 0.0, 0.0)
+    v.pane = rect(0.0, 0.0, 0.0, 0.0)
+    v.search_bar(l)
+    v.c.hairline(0.0, 48.0, WIDTH, 0.0, BORDER)
+    match l.nav.view {
+        .Root => v.root(mut l)
+        .Clipboard => { v.filters(l); v.clipboard(mut l) }
+        .Files => v.files(mut l)
+        .Settings => v.settings(mut l)
+        .Snippets => if l.drafting() { v.editor(mut l) } else { v.snippets(mut l) }
+    }
+    v.c.hairline(0.0, FOOTER, WIDTH, 0.0, BORDER)
+    v.footer(l)
+    if l.nav.mode == .Actions { v.panel(l) }
+    l.reveal = false
+}
+
+fn Look.search_bar(mut v: Look, l: Launcher) needs { Win } {
+    let icon: Icon = .Search
+    let hint: str = ""
+    match l.editing {
+        .Alias(_, _) => hint = "Alias"
+        .ClipLabel(_) => { icon = .Pin; hint = "Label for this item" }
+        .ClipSnippet(_) | .Snippet(_) => { icon = .TextQuote; hint = "Name of the snippet" }
+        .None => if !(l.recording is .None) { icon = .Keyboard; hint = "Press the new shortcut…" } else {
+            match l.nav.view {
+                .Root => hint = "Search Vein…"
+                .Clipboard => { icon = .ClipboardList; hint = "Search clipboard history…" }
+                .Files => { icon = .FileSearch; hint = "Search files by name…" }
+                .Settings => { icon = .Settings; hint = "Search settings…" }
+                .Snippets => { icon = .TextQuote; hint = "Search snippets…" }
+            }
+        }
+    }
+    v.c.icon(icon, 16.0, 16.0, 16.0, MUTED_FOREGROUND)
+    let x = v.query_x
+    let room = WIDTH - 16.0 - x
+    let y: f32 = 14.0
+    v.hit(rect(x, 0.0, room, 48.0), .Query, .Edit, hint, !l.in_draft)
+    let f: view Field = l.input
+    let shaped = v.c.shape(f.text, ENTRY)
+    let at = shaped.x_at(f.caret) / v.c.scale
+    // The part with the caret is always in sight.
+    if at - v.query_scroll > room - 2.0 { v.query_scroll = at - room + 2.0 }
+    if at < v.query_scroll { v.query_scroll = at }
+    if shaped.width / v.c.scale < room { v.query_scroll = 0.0 }
+    let limits = v.c.limit(rect(x - 1.0, 0.0, room + 2.0, 48.0))
+    let left = x - v.query_scroll
+    if f.caret != f.anchor {
+        let a = shaped.x_at(f.from()) / v.c.scale
+        let b = shaped.x_at(f.to()) / v.c.scale
+        v.c.fill(rect(left + a, y, b - a, 20.0), faded(FOREGROUND, 0.2))
+    }
+    if f.text.len() == 0u64 { let _ = v.c.text(x, y, hint, ENTRY, MUTED_FOREGROUND, room) }
+    else { v.c.draw_items(shaped.items.view_of(), left, y, ENTRY, FOREGROUND) }
+    if !l.in_draft { v.caret(left + at, y, 20.0) }
+    v.c.clip = limits
+}
+
+fn Look.caret(mut v: Look, x: f32, y: f32, line: f32) {
+    v.caret_x = x
+    v.caret_y = y
+    if v.caret_on { v.c.fill(rect(x, y + 1.0, 1.5, line - 2.0), FOREGROUND) }
+}
+
+/// Where a byte of the text is, in pixels.
+pub fn Shaped.x_at(s: Shaped, byte: u64) -> f32 {
+    for p in s.items { if p.byte >= byte { return p.x } }
+    s.width
+}
+
+/// The byte whose left edge is the closest to a position in pixels.
+pub fn Shaped.byte_at(s: Shaped, x: f32, len: u64) -> u64 {
+    for i in 0u64..s.items.len() {
+        let next = if i + 1u64 < s.items.len() { s.items[i + 1u64].x } else { s.width }
+        if x < (s.items[i].x + next) * 0.5 { return s.items[i].byte }
+    }
+    len
+}
+
+/// The place in the search field under a point.
+pub fn Look.query_byte(mut v: Look, l: Launcher, x: f32) -> u64 needs { Win } {
+    v.c.shape(l.input.text, ENTRY).byte_at((x - v.query_x + v.query_scroll) * v.c.scale, l.input.text.len())
+}
+
+// ---- Pieces ----
+
+/// The background of a row. The selected one has a fill and a ring.
+fn Look.row(mut v: Look, r: Rect, selected: bool, act: Act, role: Role, label: str) {
+    if selected { v.c.round(r, r.h * 0.5, HIGHLIGHT, HIGHLIGHT_BORDER) }
+    else if v.over(r) && r.h > 0.0 && (v.list.w == 0.0 || role == .MenuItem || v.over(v.list)) { v.c.round(r, r.h * 0.5, HOVER, NONE) }
+    v.hit(r, act, role, label, selected)
+}
+
+fn key_name(k: str) -> str { if k == "Up" { "↑" } else if k == "Down" { "↓" } else { k.clone() } }
+
+/// The keys of a shortcut such as `Ctrl+P`, one cap each, ending at `right`. Returns how wide they are.
+fn Look.keys(mut v: Look, keys: str, right: f32, middle: f32) -> f32 needs { Win } {
+    let names: Vec<str> = []
+    for k in keys.split("+") { if k.len() > 0u64 { names.push(key_name(k)) } }
+    let x = right
+    let i = names.len()
+    while i > 0u64 {
+        i -= 1u64
+        let w = v.c.measure(names[i], KEY)
+        let cap = std.f32.max(w + 12.0, 20.0)
+        x -= cap
+        v.c.round(rect(x, middle - 10.0, cap, 20.0), 6.0, MUTED, KEY_BORDER)
+        let _ = v.c.text(x + (cap - w) * 0.5, middle - 7.0, names[i], KEY, MUTED_FOREGROUND, 200.0)
+        if i > 0u64 { x -= 4.0 }
+    }
+    right - x
+}
+
+fn Look.badge(mut v: Look, text: str, right: f32, middle: f32) -> f32 needs { Win } {
+    let w = v.c.measure(text, LABEL)
+    let r = rect(right - w - 16.0, middle - 10.0, w + 16.0, 20.0)
+    v.c.round(r, 10.0, MUTED, KEY_BORDER)
+    let _ = v.c.text(r.x + 8.0, middle - 8.0, text, LABEL, FOREGROUND, w + 1.0)
+    r.w
+}
+
+/// A text that ends at `right`. Returns how wide it is.
+fn Look.right_text(mut v: Look, text: str, right: f32, middle: f32, style: Style, colour: u32) -> f32 needs { Win } {
+    let w = v.c.measure(text, style)
+    let _ = v.c.text(right - w, middle - style.line * 0.5, text, style, colour, w + 1.0)
+    w
+}
+
+/// Two texts in a row that share the room: when it is short, each one loses in proportion.
+fn Look.pair(mut v: Look, x: f32, right: f32, middle: f32, first: str, style: Style, second: str) needs { Win } {
+    let a = v.c.measure(first, style)
+    let b = if second.len() == 0u64 { 0.0 } else { v.c.measure(second, CAPTION) }
+    // The first one takes the room it needs, and the other what is left.
+    let less = std.f32.max(a + 8.0 - (right - x), 0.0)
+    let _ = v.c.text(x, middle - style.line * 0.5, first, style, FOREGROUND, a - less + 0.01)
+    if b > 0.0 {
+        let from = x + a - less + 8.0
+        let _ = v.c.text(from, middle - 8.0, second, CAPTION, MUTED_FOREGROUND, right - from)
+    }
+}
+
+fn Look.empty(mut v: Look, r: Rect, title: str, detail: str) needs { Win } {
+    let top = r.y + (r.h - 40.0) * 0.5
+    let w = v.c.measure(title, STRONG)
+    let _ = v.c.text(r.x + (r.w - w) * 0.5, top, title, STRONG, FOREGROUND, r.w)
+    let d = std.f32.min(v.c.measure(detail, CAPTION), r.w - 32.0)
+    let _ = v.c.text(r.x + (r.w - d) * 0.5, top + 24.0, detail, CAPTION, MUTED_FOREGROUND, d + 0.5)
+}
+
+/// Start a list with `height` of content. `at` and `size` are the place of the selected row in it.
+/// Returns where its content starts and the limits to put back.
+fn Look.begin_list(mut v: Look, mut l: Launcher, r: Rect, height: f32, at: f32, size: f32) -> (f32, [i32; 4]) {
+    v.list = r
+    v.list_height = height
+    if l.reveal {
+        if at < l.scroll { l.scroll = at }
+        if at + size > l.scroll + r.h { l.scroll = at + size - r.h }
+    }
+    l.scroll = std.f32.max(0.0, std.f32.min(l.scroll, height - r.h))
+    (r.y - l.scroll, v.c.limit(r))
+}
+
+/// A thin bar that tells how much is out of sight, while the mouse is over the area.
+fn Look.bar(mut v: Look, r: Rect, scroll: f32, height: f32) {
+    if height <= r.h + 0.5 || !v.over(r) { return }
+    let size = std.f32.max(24.0, r.h * r.h / height)
+    let y = r.y + (r.h - size) * scroll / (height - r.h)
+    v.c.round(rect(r.right() - 5.0, y + 2.0, 3.0, size - 4.0), 1.5, faded(FOREGROUND, 0.25), NONE)
+}
+
+fn body_area() -> Rect { rect(0.0, 49.0, WIDTH, FOOTER - 49.0) }
+
+/// Rows of the same height across the window: applications, files and settings.
+fn Look.begin_rows(mut v: Look, mut l: Launcher, count: u64, extra: f32) -> (f32, [i32; 4]) {
+    // After a search the first row is at the top of the list, without the room above it.
+    if l.searched { l.scroll = 6.0; l.searched = false }
+    let at = 6.0 + l.nav.selected.to_f32() * TALL_ROW
+    v.begin_list(mut l, body_area(), count.to_f32() * TALL_ROW + 12.0 + extra, at, TALL_ROW)
+}
+
+fn tall_row(top: f32, i: u64) -> Rect { rect(8.0, top + 6.0 + i.to_f32() * TALL_ROW, WIDTH - 16.0, TALL_ROW) }
+
+fn seen(r: Rect, area: Rect) -> bool { r.bottom() > area.y && r.y < area.bottom() }
+
+// ---- Root Search ----
+
+fn Look.root(mut v: Look, mut l: Launcher) needs { Win } {
+    if l.root.len() == 0u64 {
+        if l.indexing { v.empty(body_area(), "Indexing applications…", "Results will appear as soon as the index is ready") }
+        else { v.empty(body_area(), "No matching results", "Try a different application or command") }
+        return
+    }
+    let (top, limits) = v.begin_rows(mut l, l.root.len(), 0.0)
+    for i in 0u64..l.root.len() {
+        let r = tall_row(top, i)
+        if !seen(r, v.list) { continue }
+        let item: view RootItem = l.root[i]
+        v.row(r, i == l.nav.selected, .Row(i), .Option, item.title)
+        let middle = r.y + r.h * 0.5
+        v.root_icon(l, item, r.x + 10.0, middle - 10.0)
+        let kind = match item.kind { .WebPage => "Browser", .Command => "Command", .Application => if item.packaged { "Store App" } else { "Application" } }
+        let right = r.right() - 10.0
+        right -= v.right_text(kind, right, middle, CAPTION, MUTED_FOREGROUND) + 8.0
+        let hotkey = l.hotkey_label(item.kind, item.id)
+        if hotkey.len() > 0u64 { right -= v.keys(hotkey, right, middle) + 8.0 }
+        if item.alias.len() > 0u64 { right -= v.badge(item.alias, right, middle) + 8.0 }
+        v.pair(r.x + 38.0, right, middle, item.title, BODY, item.folder)
+    }
+    v.c.clip = limits
+    v.bar(v.list, l.scroll, v.list_height)
+}
+
+fn command_icon(c: CommandId) -> Icon {
+    match c { .AnnotateArea => .Pencil, .CaptureArea => .Crop, .CaptureText => .ScanText, .ClipboardHistory => .ClipboardList, .SearchFiles => .FileSearch, .Settings => .Settings, .Snippets => .TextQuote }
+}
+
+fn Look.root_icon(mut v: Look, l: Launcher, item: RootItem, x: f32, y: f32) needs { Win } {
+    match item.kind {
+        .Command => v.c.icon(command_icon(commands()[command_at(item.id)].id), x + 2.0, y + 2.0, 16.0, FOREGROUND)
+        .WebPage => v.c.icon(.Globe, x + 2.0, y + 2.0, 16.0, MUTED_FOREGROUND)
+        .Application => if l.icons.position(item.id) is .Some(i) {
+            v.c.picture(l.icons.pictures[i], fitted(l.icons.pictures[i], rect(x, y, 20.0, 20.0)), 0.0)
+        } else {
+            v.c.round(rect(x, y, 20.0, 20.0), 6.0, MUTED, NONE)
+            let letter = initial(item.title)
+            let w = v.c.measure(letter, CAPTION)
+            let _ = v.c.text(x + (20.0 - w) * 0.5, y + 2.0, letter, CAPTION, MUTED_FOREGROUND, 20.0)
+        }
+    }
+}
+
+/// The largest rectangle with the shape of the picture inside another, in its middle.
+fn fitted(p: Picture, r: Rect) -> Rect {
+    if p.width <= 0i32 || p.height <= 0i32 { return r }
+    let k = std.f32.min(r.w / p.width.to_f32(), r.h / p.height.to_f32())
+    let w = p.width.to_f32() * k
+    let h = p.height.to_f32() * k
+    rect(r.x + (r.w - w) * 0.5, r.y + (r.h - h) * 0.5, w, h)
+}
+
+// ---- Clipboard History ----
+
+fn Look.filters(mut v: Look, l: Launcher) needs { Win } {
+    let x: f32 = 10.0
+    for i in 0u64..FILTERS {
+        let name = filter_label(i)
+        let w = v.c.measure(name, LABEL)
+        let r = rect(x, 57.0, w + 24.0, 26.0)
+        let on = i == l.filter
+        if on { v.c.round(r, 13.0, PRIMARY, NONE) } else if v.over(r) { v.c.round(r, 13.0, HOVER, NONE) }
+        let _ = v.c.text(x + 12.0, 62.0, name, LABEL, if on { PRIMARY_FOREGROUND } else { MUTED_FOREGROUND }, w + 1.0)
+        v.hit(r, .Filter(i), .Button, name, on)
+        x += r.w + 4.0
+    }
+    let _ = v.right_text(count_of(l.clips.len().to_i64(), "item"), WIDTH - 10.0, 70.0, CAPTION, MUTED_FOREGROUND)
+}
+
+fn Look.clipboard(mut v: Look, mut l: Launcher) needs { Win } {
+    let area = rect(0.0, 91.0, LIST_WIDTH, FOOTER - 91.0)
+    if l.clips.len() == 0u64 {
+        let whole = rect(0.0, 91.0, WIDTH, FOOTER - 91.0)
+        if l.input.text.len() == 0u64 { v.empty(whole, "Nothing here yet", "Text and images you copy will appear here") }
+        else { v.empty(whole, "No matching items", "Try other words or another type") }
+        return
+    }
+    let height: f32 = 0.0
+    let at: f32 = 0.0
+    for r in l.clip_rows {
+        if r is .Entry(i) { if i == l.nav.selected { at = height }; height += ROW } else { height += HEADING }
+    }
+    let (y, limits) = v.begin_list(mut l, area, height, at, ROW)
+    for row in l.clip_rows {
+        match row {
+            .Heading(s) => {
+                if seen(rect(0.0, y, 1.0, HEADING), area) { let _ = v.c.text(16.0, y + 6.0, s.label(), LABEL, MUTED_FOREGROUND, 280.0) }
+                y += HEADING
+            }
+            .Entry(i) => {
+                let r = rect(6.0, y, LIST_WIDTH - 12.0, ROW)
+                if seen(r, area) { v.clip_row(l, i, r) }
+                y += ROW
+            }
+        }
+    }
+    v.c.clip = limits
+    v.bar(area, l.scroll, height)
+    v.c.hairline(LIST_WIDTH, 91.0, 0.0, FOOTER - 91.0, BORDER)
+    if l.selected_clip() is .Some(i) { v.clip_preview(mut l, i) }
+}
+
+fn kind_icon(k: ClipKind) -> Icon { match k { .Text | .Color => .FileText, .Link => .Link, .Code => .Code, .Image => .Image } }
+
+fn Look.clip_row(mut v: Look, l: Launcher, i: u64, r: Rect) needs { Win } {
+    let c: view Clip = l.all_clips[l.clips[i]]
+    let title = clip_title(c)
+    v.row(r, i == l.nav.selected, .Row(i), .Option, if c.label.len() > 0u64 { c.label.clone() } else { title.clone() })
+    let middle = r.y + 16.0
+    let colour: Option<u32> = if c.kind == .Color { parse_color(c.text) } else { .None }
+    if colour is .Some(rgb) { v.c.round(rect(r.x + 10.0, middle - 8.0, 16.0, 16.0), 4.0, rgb | 4278190080u32, 0x33FFFFFFu32) }
+    else { v.c.icon(kind_icon(c.kind), r.x + 10.0, middle - 8.0, 16.0, MUTED_FOREGROUND) }
+    let right = r.right() - 10.0
+    if c.pinned { v.c.icon(.Pin, right - 12.0, middle - 6.0, 12.0, MUTED_FOREGROUND); right -= 20.0 }
+    if c.label.len() > 0u64 { v.pair(r.x + 34.0, right, middle, c.label, STRONG, title) }
+    else { let _ = v.c.text(r.x + 34.0, middle - 9.0, title, BODY, FOREGROUND, right - r.x - 34.0) }
+}
+
+fn Look.clip_preview(mut v: Look, mut l: Launcher, i: u64) needs { Win } {
+    let c: view Clip = l.all_clips[i]
+    let lines: Vec<(str, str)> = []
+    let shown: view str = if l.preview is .Text(full) { full } else { c.text }
+    lines.push(("Size", if c.kind == .Image { "${c.width} × ${c.height} · ${byte_size(c.bytes)}" } else { text_size(c, shown) }))
+    if c.image_text is .Some(found) && found.len() > 0u64 { lines.push(("Text", one_line(found))) }
+    if c.source.len() > 0u64 { lines.push(("Copied from", one_line(c.source))) }
+    lines.push(("Copied", l.time.describe(c.created)))
+    if c.uses > 0i64 { lines.push(("Used", "${count_of(c.uses, "time")} · ${l.time.describe(c.used)}")) }
+    let top = FOOTER - 20.0 - 24.0 * (lines.len() + 1u64).to_f32()
+    let x = LIST_WIDTH + 1.0
+    v.c.hairline(x, top - 1.0, WIDTH - x, 0.0, BORDER)
+    let right = WIDTH - 16.0
+    let _ = v.c.text(x + 16.0, top + 14.0, "Type", CAPTION, MUTED_FOREGROUND, 100.0)
+    let _ = v.badge(c.kind.label(), right, top + 22.0)
+    let middle = top + 46.0
+    for line in lines {
+        let w = v.c.text(x + 16.0, middle - 8.0, line.0, CAPTION, MUTED_FOREGROUND, 200.0)
+        let room = right - x - 16.0 - w - 24.0
+        let have = std.f32.min(v.c.measure(line.1, CAPTION), room)
+        let _ = v.c.text(right - have, middle - 8.0, line.1, CAPTION, FOREGROUND, have + 0.01)
+        middle += 24.0
+    }
+    let area = rect(x, 91.0, WIDTH - x, top - 1.0 - 91.0)
+    match l.preview {
+        .Image(p) => v.image(p, area)
+        .Failed(error) => v.empty(area, "Preview unavailable", error)
+        .Text(full) => v.long_text(mut l.preview_scroll, "clip ${c.id} full", full, if c.kind == .Code { CODE } else { BODY_TALL }, area, .None)
+        .None => if c.kind != .Image { v.long_text(mut l.preview_scroll, "clip ${c.id} ${c.text.len()}", c.text, if c.kind == .Code { CODE } else { BODY_TALL }, area, if c.kind == .Color { parse_color(c.text) } else { .None }) }
+    }
+}
+
+/// Icons and other small images stay at their own size instead of being blown up.
+fn Look.image(mut v: Look, p: Picture, area: Rect) {
+    let inside = area.inset(16.0)
+    let small = p.width <= 200i32 && p.height <= 120i32
+    let r = if small { rect(inside.x + (inside.w - p.width.to_f32()) * 0.5, inside.y + (inside.h - p.height.to_f32()) * 0.5, p.width.to_f32(), p.height.to_f32()) } else { fitted(p, inside) }
+    v.c.picture(p, r, 0.0)
+    v.hit(r, .None, .Text, "Copied image", false)
+}
+
+/// A text of several lines that can be scrolled, below its colour when it is one.
+fn Look.long_text(mut v: Look, mut scroll: f32, key: str, text: str, style: Style, area: Rect, colour: Option<u32>) needs { Win } {
+    v.pane = area
+    let width = area.w - 32.0
+    if v.wrapped_for != key { v.wrapped = v.c.wrap(text, style, width, 20000u64); v.wrapped_for = key.clone() }
+    let above: f32 = if colour is .Some(_) { 132.0 } else { 0.0 }
+    v.pane_height = v.wrapped.len().to_f32() * style.line + 32.0 + above
+    scroll = std.f32.max(0.0, std.f32.min(scroll, v.pane_height - area.h))
+    let limits = v.c.limit(area)
+    let y = area.y + 16.0 - scroll
+    if colour is .Some(rgb) { v.c.round(rect(area.x + 16.0, y, width, 120.0), 10.0, rgb | 4278190080u32, 0x1FFFFFFFu32) }
+    y += above
+    for i in 0u64..v.wrapped.len() {
+        let line = v.wrapped[i]
+        if y + style.line > area.y && y < area.bottom() { let _ = v.c.text(area.x + 16.0, y, text[line.from..line.to], style, FOREGROUND, width + 40.0) }
+        y += style.line
+    }
+    v.c.clip = limits
+    v.bar(area, scroll, v.pane_height)
+    v.hit(area, .None, .Text, first_chars(text, 2000u64), false)
+}
+
+fn text_size(c: Clip, shown: str) -> str {
+    let characters = count_of(c.chars, "character")
+    if std.text.char_count(shown).to_i64() != c.chars { return if c.chars > PREVIEW_CHARS { "$characters · showing the first $PREVIEW_CHARS" } else { characters } }
+    let words: i64 = 0i64
+    let inside = false
+    let lines: i64 = 0i64
+    for ch in shown.chars() {
+        let space = std.text.is_whitespace(ch)
+        if !space && !inside { words += 1i64 }
+        inside = !space
+        if ch == 10u32 { lines += 1i64 }
+    }
+    if shown.len() > 0u64 && !shown.ends_with("\n") { lines += 1i64 }
+    "$characters · ${count_of(words, "word")} · ${count_of(lines, "line")}"
+}
+
+// ---- Search Files ----
+
+fn Look.files(mut v: Look, mut l: Launcher) needs { Win } {
+    if l.files.len() == 0u64 {
+        match l.file_search {
+            .Failed(error) => v.empty(body_area(), "Files cannot be searched", error)
+            .Done => v.empty(body_area(), "No matching files", "Only folders indexed by Windows are searched")
+            _ => {}
+        }
+        return
+    }
+    let (top, limits) = v.begin_rows(mut l, l.files.len(), 0.0)
+    for i in 0u64..l.files.len() {
+        let r = tall_row(top, i)
+        if !seen(r, v.list) { continue }
+        let f: view FileEntry = l.files[i]
+        let name = file_name(f.path)
+        v.row(r, i == l.nav.selected, .Row(i), .Option, name)
+        let middle = r.y + r.h * 0.5
+        v.c.icon(file_icon(f, name), r.x + 10.0, middle - 8.0, 16.0, MUTED_FOREGROUND)
+        let right = r.right() - 10.0
+        if f.modified > 0i64 { right -= v.right_text(l.time.describe(f.modified), right, middle, CAPTION, MUTED_FOREGROUND) + 8.0 }
+        v.pair(r.x + 34.0, right, middle, name, BODY, short_folder(folder_of(f.path), v.home))
+    }
+    v.c.clip = limits
+    v.bar(v.list, l.scroll, v.list_height)
+}
+
+pub fn extension(name: str) -> str {
+    let i = name.len()
+    while i > 1u64 { i -= 1u64; if name.byte(i) == 46u8 { return std.text.lower(cut(name, i + 1u64, name.len())) } }
+    ""
+}
+
+const IMAGES: str = " png jpg jpeg gif webp bmp svg ico heic psd "
+const SOURCES: str = " rs js ts tsx jsx py cs cpp c h java go html css json toml yaml yml xml sql sh ps1 php "
+const DOCUMENTS: str = " txt md pdf doc docx odt rtf xls xlsx csv ppt pptx log "
+
+fn file_icon(f: FileEntry, name: str) -> Icon {
+    if f.is_folder { return .Folder }
+    let ext = " ${extension(name)} "
+    if ext.len() < 3u64 { return .File }
+    if IMAGES.contains(ext) { .Image } else if SOURCES.contains(ext) { .Code } else if DOCUMENTS.contains(ext) { .FileText } else { .File }
+}
+
+// ---- Settings ----
+
+fn Look.settings(mut v: Look, mut l: Launcher) needs { Win } {
+    if l.setting_rows.len() == 0u64 { v.empty(body_area(), "No matching settings", "Try other words"); return }
+    let help = "To leave an application out of Clipboard History, select something copied from it and choose Stop Recording This Application."
+    let (top, limits) = v.begin_rows(mut l, l.setting_rows.len(), 52.0)
+    for i in 0u64..l.setting_rows.len() {
+        let r = tall_row(top, i)
+        if !seen(r, v.list) { continue }
+        let title = l.setting_rows[i].title()
+        v.row(r, i == l.nav.selected, .Row(i), .Option, title)
+        let middle = r.y + r.h * 0.5
+        let right = r.right() - 10.0
+        let icon: Icon = .Ban
+        let detail: str = ""
+        let used: f32 = 0.0
+        match l.setting_rows[i] {
+            .Shortcut => { icon = .Keyboard; used = v.keys(l.settings.launcher.display, right, middle) }
+            .SearchEngine => { icon = .Globe; used = v.badge(ENGINES[l.settings.engine], right, middle) }
+            .UpdateChecks => { icon = .Bell; detail = "Asks GitHub once a day"; used = v.badge(if l.settings.check_updates { "On" } else { "Off" }, right, middle) }
+            .Version => {
+                icon = .Download
+                detail = match l.update { .Unknown => "", .Checking => "Checking…", .Latest => "This is the latest version", .Available(n) => "$n is available", .Failed(e) => "Could not check: $e" }
+                used = v.badge(VERSION, right, middle)
+            }
+            .IgnoredApp(_) => { detail = "Not recorded in Clipboard History"; used = v.badge("Ignored", right, middle) }
+        }
+        v.c.icon(icon, r.x + 10.0, middle - 8.0, 16.0, MUTED_FOREGROUND)
+        v.pair(r.x + 34.0, right - used - 8.0, middle, title, BODY, detail)
+    }
+    let y = top + 6.0 + l.setting_rows.len().to_f32() * TALL_ROW + 10.0
+    for line in v.c.wrap(help, CAPTION, WIDTH - 36.0, 4u64) { let _ = v.c.text(18.0, y, help[line.from..line.to], CAPTION, MUTED_FOREGROUND, WIDTH); y += 16.0 }
+    v.c.clip = limits
+    v.bar(v.list, l.scroll, v.list_height)
+}
+
+// ---- Snippets ----
+
+fn Look.snippets(mut v: Look, mut l: Launcher) needs { Win } {
+    if l.shown_snippets.len() == 0u64 {
+        if l.input.text.len() == 0u64 { v.empty(body_area(), "No snippets yet", "Ctrl+N writes one · Ctrl+S saves one from Clipboard History") }
+        else { v.empty(body_area(), "No matching snippets", "Try other words") }
+        return
+    }
+    let area = rect(0.0, 49.0, LIST_WIDTH, FOOTER - 49.0)
+    let at = l.nav.selected.to_f32() * ROW
+    let (top, limits) = v.begin_list(mut l, area, l.shown_snippets.len().to_f32() * ROW + 12.0, at, ROW + 12.0)
+    for i in 0u64..l.shown_snippets.len() {
+        let r = rect(6.0, top + 6.0 + i.to_f32() * ROW, LIST_WIDTH - 12.0, ROW)
+        if !seen(r, area) { continue }
+        let s: view Snippet = l.snippets[l.shown_snippets[i]]
+        v.row(r, i == l.nav.selected, .Row(i), .Option, s.name)
+        v.c.icon(.TextQuote, r.x + 10.0, r.y + 8.0, 16.0, MUTED_FOREGROUND)
+        v.pair(r.x + 34.0, r.right() - 10.0, r.y + 16.0, s.name, BODY, one_line(s.text))
+    }
+    v.c.clip = limits
+    v.bar(area, l.scroll, v.list_height)
+    v.c.hairline(LIST_WIDTH, 49.0, 0.0, FOOTER - 49.0, BORDER)
+    if l.selected_snippet() is .Some(i) {
+        let s: view Snippet = l.snippets[i]
+        v.long_text(mut l.preview_scroll, "snippet ${s.id} ${s.text.len()}", s.text, BODY_TALL, rect(LIST_WIDTH + 1.0, 49.0, WIDTH - LIST_WIDTH - 1.0, FOOTER - 49.0), .None)
+    }
+}
+
+/// The line of the text being written where a byte is.
+pub fn Look.line_of(v: Look, byte: u64) -> u64 {
+    let found: u64 = 0u64
+    for i in 0u64..v.draft_lines.len() { if v.draft_lines[i].from <= byte { found = i } }
+    found
+}
+
+/// The text of the snippet being written. Its name goes in the search field above.
+fn Look.editor(mut v: Look, mut l: Launcher) needs { Win } {
+    let area = body_area()
+    let x: f32 = 16.0
+    let width = WIDTH - 32.0
+    v.draft_lines = v.c.wrap(l.draft.text, BODY_TALL, width - 2.0, 100000u64)
+    let height = v.draft_lines.len().to_f32() * 20.0 + 32.0
+    let row = v.line_of(l.draft.caret)
+    let (top, limits) = v.begin_list(mut l, area, height, row.to_f32() * 20.0, 52.0)
+    v.hit(area, .Draft, .Edit, "Text to paste", l.in_draft)
+    if l.draft.text.len() == 0u64 { let _ = v.c.text(x, top + 16.0, "Text to paste", BODY_TALL, MUTED_FOREGROUND, width) }
+    let from = l.draft.from()
+    let to = l.draft.to()
+    for i in 0u64..v.draft_lines.len() {
+        let y = top + 16.0 + i.to_f32() * 20.0
+        if y + 20.0 < area.y || y > area.bottom() { continue }
+        let line = v.draft_lines[i]
+        let shaped = v.c.shape(l.draft.text[line.from..line.to], BODY_TALL)
+        if from < to && from <= line.to && to > line.from {
+            let a = shaped.x_at(std.num.max(from, line.from) - line.from) / v.c.scale
+            let b = if to > line.to { shaped.width / v.c.scale + 4.0 } else { shaped.x_at(to - line.from) / v.c.scale }
+            v.c.fill(rect(x + a, y, b - a, 20.0), faded(FOREGROUND, 0.2))
+        }
+        v.c.draw_items(shaped.items.view_of(), x, y, BODY_TALL, FOREGROUND)
+        if l.in_draft && i == row { v.caret(x + shaped.x_at(l.draft.caret - line.from) / v.c.scale, y, 20.0) }
+    }
+    v.c.clip = limits
+    v.bar(area, l.scroll, height)
+}
+
+/// The place in the text being written under a point.
+pub fn Look.draft_byte(mut v: Look, l: Launcher, x: f32, y: f32) -> u64 needs { Win } {
+    if v.draft_lines.len() == 0u64 { return 0u64 }
+    let row = std.f32.max(0.0, (y - v.list.y - 16.0 + l.scroll) / 20.0).to_u64()
+    let line = v.draft_lines[std.num.min(row, v.draft_lines.len() - 1u64)]
+    line.from + v.c.shape(l.draft.text[line.from..line.to], BODY_TALL).byte_at((x - 16.0) * v.c.scale, line.to - line.from)
+}
+
+/// `Up` and `Down` in the text being written keep the column.
+pub fn Look.draft_step(mut v: Look, l: Launcher, down: bool) -> u64 needs { Win } {
+    let row = v.line_of(l.draft.caret)
+    if !down && row == 0u64 { return 0u64 }
+    if down && row + 1u64 >= v.draft_lines.len() { return l.draft.text.len() }
+    let line = v.draft_lines[row]
+    let x = v.c.shape(l.draft.text[line.from..line.to], BODY_TALL).x_at(l.draft.caret - line.from)
+    let next = v.draft_lines[if down { row + 1u64 } else { row - 1u64 }]
+    next.from + v.c.shape(l.draft.text[next.from..next.to], BODY_TALL).byte_at(x, next.to - next.from)
+}
+
+// ---- Footer and action menu ----
+
+/// A word and its key, ending at `right`. Returns where the next one goes.
+fn Look.tip(mut v: Look, keys: str, word: str, right: f32, act: Act, label: str) -> f32 needs { Win } {
+    let middle = FOOTER + 21.0
+    let k = v.keys(keys, right, middle)
+    let w = v.right_text(word, right - k - 6.0, middle, CAPTION, MUTED_FOREGROUND)
+    let x = right - k - 6.0 - w
+    if act != .None { v.hit(rect(x - 4.0, FOOTER + 6.0, right - x + 8.0, 30.0), act, .Button, label, false) }
+    x - 14.0
+}
+
+fn Look.footer(mut v: Look, l: Launcher) needs { Win } {
+    let x = WIDTH - 16.0
+    if !(l.editing is .None) || !(l.recording is .None) { x = v.tip("Esc", "Cancel", x, .None, "") }
+    else {
+        x = v.tip("Tab", "Actions", x, .Actions, "Show actions")
+        match l.nav.view {
+            .Root => {
+                x = v.tip("Enter", "Open", x, .None, "")
+                if l.update is .Available(version) {
+                    let name = "Vein $version"
+                    let w = v.c.measure(name, LABEL)
+                    let r = rect(x - w - 38.0, FOOTER + 9.0, w + 38.0, 24.0)
+                    v.c.round(r, 12.0, PRIMARY, NONE)
+                    v.c.icon(.Download, r.x + 10.0, r.y + 6.0, 12.0, PRIMARY_FOREGROUND)
+                    let _ = v.c.text(r.x + 28.0, r.y + 4.0, name, LABEL, PRIMARY_FOREGROUND, w + 1.0)
+                    v.hit(r, .Download, .Button, "Download the new version", false)
+                    x = r.x - 14.0
+                }
+            }
+            .Clipboard => { x = v.tip("Enter", "Paste", x, .None, ""); x = v.tip("Ctrl+P", "Pin", x, .None, "") }
+            .Files => x = v.tip("Enter", "Open", x, .None, "")
+            .Settings => x = v.tip("Enter", "Change", x, .None, "")
+            .Snippets => { x = v.tip("Enter", "Paste", x, .None, ""); x = v.tip("Ctrl+N", "New", x, .NewSnippet, "New snippet") }
+        }
+    }
+    if l.drafting() { x = v.tip("Ctrl+Enter", "Save", x, .SaveDraft, "Save the snippet") }
+    let _ = v.c.text(16.0, FOOTER + 13.0, l.status, CAPTION, MUTED_FOREGROUND, x - 16.0)
+    v.hit(rect(16.0, FOOTER + 6.0, x - 16.0, 30.0), .None, .Status, l.status, false)
+}
+
+/// One entry of the action menu. `group` puts a line above it.
+struct MenuItem { icon: Icon, label: str, keys: str = "", red: bool = false, group: bool = false }
+
+fn menu_of(l: Launcher) -> Vec<MenuItem> {
+    let items: Vec<MenuItem> = []
+    match l.nav.view {
+        .Root => for a in l.actions_of_root() {
+            let (icon, keys): (Icon, str) = match a { .Open => (.ExternalLink, "Enter"), .RunAsAdministrator => (.Shield, "Ctrl+Enter"), .ShowInExplorer => (.FolderOpen, "Ctrl+Shift+F"), .SetHotkey | .ClearHotkey => (.Keyboard, ""), .SetAlias | .ClearAlias => (.Pencil, "") }
+            items.push(MenuItem { icon, label: a.label(), keys: move keys, group: a == .SetHotkey })
+        }
+        .Clipboard => {
+            let pinned = if l.selected_clip() is .Some(i) { l.all_clips[i].pinned } else { false }
+            for a in l.actions_of_clip() {
+                let icon: Icon = match a { .Paste => .ClipboardPaste, .Copy => .Copy, .CopyImageText => .ScanText, .TogglePin => if pinned { .PinOff } else { .Pin }, .SetLabel => .Pencil, .MovePinUp => .ArrowUp, .MovePinDown => .ArrowDown, .SaveAsSnippet => .TextQuote, .Delete => .Trash2, .IgnoreSource => .Ban, .ClearUnpinned => .Eraser }
+                let label = if a == .ClearUnpinned && l.confirming == .ClearUnpinned { "Confirm: Delete All" } else { a.label(pinned) }
+                items.push(MenuItem { icon, label: move label, keys: a.shortcut(), red: a == .Delete || a == .ClearUnpinned, group: a == .TogglePin || a == .Delete })
+            }
+        }
+        .Files => for a in file_actions() { items.push(MenuItem { icon: match a { .Open => .ExternalLink, .ShowInExplorer => .FolderOpen, .CopyPath => .Copy }, label: a.label(), keys: a.shortcut() }) }
+        .Settings => for a in l.actions_of_setting() {
+            items.push(MenuItem { icon: match a { .ChangeShortcut => .Keyboard, .ResetShortcut | .CheckNow => .RefreshCw, .SearchWith(_) => .Globe, .TurnUpdatesOn | .TurnUpdatesOff => .Bell, .OpenDownload => .ExternalLink, .RecordAgain => .ClipboardList }, label: a.label() })
+        }
+        .Snippets => for a in snippet_actions() {
+            let label = if a == .Delete && l.confirming == .DeleteSnippet { "Confirm: Delete" } else { a.label() }
+            items.push(MenuItem { icon: match a { .Paste => .ClipboardPaste, .Copy => .Copy, .Edit => .Pencil, .New => .Plus, .Delete => .Trash2 }, label: move label, keys: a.shortcut(), red: a == .Delete, group: a == .Edit || a == .Delete })
+        }
+    }
+    items
+}
+
+fn Look.panel(mut v: Look, l: Launcher) needs { Win } {
+    let items = menu_of(l)
+    let height: f32 = 12.0
+    for i in items { height += if i.group { 45.0 } else { 32.0 } }
+    let r = rect(WIDTH - 310.0, HEIGHT - 46.0 - height, 300.0, height)
+    v.c.shadow(r, 22.0, 8.0, 24.0, 0.5)
+    v.c.round(r, 22.0, POPOVER, KEY_BORDER)
+    // What is under the menu cannot be clicked.
+    v.menu_said = v.c.said.len()
+    v.hit(r, .None, .Menu, "Actions", false)
+    let y = r.y + 6.0
+    for i in 0u64..items.len() {
+        let item: view MenuItem = items[i]
+        if item.group { v.c.hairline(r.x + 6.0, y + 6.0, 288.0, 0.0, BORDER); y += 13.0 }
+        let row = rect(r.x + 6.0, y, 288.0, ROW)
+        v.row(row, i == l.nav.action, .Action(i), .MenuItem, item.label)
+        v.c.icon(item.icon, row.x + 10.0, y + 8.0, 16.0, if item.red { DESTRUCTIVE } else { MUTED_FOREGROUND })
+        let _ = v.c.text(row.x + 34.0, y + 7.0, item.label, BODY, if item.red { DESTRUCTIVE } else { FOREGROUND }, 200.0)
+        if item.keys.len() > 0u64 { let _ = v.keys(item.keys, row.right() - 10.0, y + 16.0) }
+        y += ROW
+    }
+}

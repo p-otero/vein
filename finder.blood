@@ -1,0 +1,327 @@
+/// Fuzzy search with the same rules and points as `nucleo`, so results come in the same order.
+///
+/// Every word of the query has to match. `^`, `$`, `'` and `!` at the ends of a word ask for the
+/// start, the end, the exact text or its absence.
+namespace vein
+
+const MATCH: i32 = 16i32
+const GAP: i32 = 3i32
+const GAP_MORE: i32 = 1i32
+const BOUNDARY: i32 = 8i32
+const CONSECUTIVE: i32 = 4i32
+
+/// Letters with an accent, each one before the letter it counts as.
+const ACCENTS: str = "ÀAÁAÂAÃAÄAÅAÇCÈEÉEÊEËEÌIÍIÎIÏIÑNÒOÓOÔOÕOÖOØOÙUÚUÛUÜUÝYßsàaáaâaãaäaåaçcèeéeêeëeìiíiîiïiñnòoóoôoõoöoøoùuúuûuüuýyÿyāaăaąaćcĉcċcčcďdđdēeĕeėeęeěeĝgğgġgģgĥhħhĩiīiĭiįiİIıiĵjķkĺlļlľlŀlłlńnņnňnōoŏoőoŕrŗrřrśsŝsşsšsţtťtŧtũuūuŭuůuűuųuŵwŷyŸYźzżzžzſsƀbƁBƃbƆOƈcƉDƊDƌdƎEƐEƒfƓGƗIƙkƚlƜMƝNƞnƟOơoƥpƫtƭtƮTưuƲVƴyƶzǎaǐiǒoǔuǝeǥgǧgǩkǫoǰjǵgǹnȁaȃaȅeȇeȉiȋiȍoȏoȑrȓrȕuȗușsțtȟhȠNȡdȥzȧaȩeȯoȳyȴlȵnȶtȷjȺAȻCȼcȽLȾTȿsɀzɃBɄUɅVɆEɇeɈJɉjɊQɋqɌRɍrɎYɏyɐaɑaɓbɔoɕcɖdɗdɘeɛeɜeɝeɞeɟjɠgɡgɢGɥhɦhɨiɪIɫlɬlɭlɯmɰmɱmɲnɳnɴNɵoɹrɺrɻrɼrɽrɾrɿrʀRʁRʂsʇtʈtʉuʋvʌvʍwʎyʏYʐzʑzʗcʙBʚeʛGʜHʝjʞkʟLʠqʮhͣaͤeͥiͦoͧuͨcͩdͪhͫmͬrͭtͮvͯxᴀAᴃBᴄCᴅDᴇEᴈeᴉiᴊJᴋKᴌLᴍMᴎNᴏOᴐOᴑoᴒoᴓoᴖoᴗoᴘPᴙRᴚRᴛTᴜUᴝuᴞuᴟmᴠVᴡWᴢZᵢiᵣrᵤuᵥvḁaḃbḅbḇbḋdḍdḏdḑdḓdḙeḛeḟfḡgḣhḥhḧhḩhḫhḭiḱkḳkḵkḷlḻlḽlḿmṁmṃmṅnṇnṉnṋnṕpṗpṙrṛrṟrṡsṣsṫtṭtṯtṱtṳuṵuṷuṽvṿvẁwẃwẅwẇwẉwẋxẍxẏyẑzẓzẕzẖhẗtẘwẙyẚaẛsạaảaẤAấaẦAầaẨAẩaẪAẫaẬAậaẮAắaẰAằaẲAẳaẴAẵaẶAặaẹeẻeẽeẾEếeỀEềeỂEểeỄEễeỆEệeỉiịiọoỏoỐOốoỒOồoỔOổoỖOỗoỘOộoỚOớoỜOờoỞOởoỠOỡoỢOợoụuủuỨUứuỪUừuỬUửuỮUữuỰUựuỳyỵyỷyỹyⁱiₕhₖkₗlₘmₚpₛsₜtↄc"
+
+@derive(Copy, Eq) enum Kind { Fuzzy, Substring, Prefix, Postfix, Exact }
+
+/// `plain` words have no accents, and find letters with them too.
+struct Atom { needle: Vec<u32>, kind: Kind, inverse: bool, plain: bool }
+
+/// Room for the calculations, kept between searches.
+pub struct Finder {
+    priv chars: Vec<u32> = []
+    priv bonus: Vec<u8> = []
+    priv kinds: Vec<u8> = []
+    priv accents: Vec<u32> = []
+    priv plain: bool = false
+    priv ascii: bool = true
+    priv now: Vec<i32> = []
+    priv next: Vec<i32> = []
+    priv run_now: Vec<i32> = []
+    priv run_next: Vec<i32> = []
+    priv offs: Vec<u64> = []
+}
+
+// The kinds of character, in the order the rules compare them.
+const WHITE: u8 = 0u8
+const OTHER: u8 = 1u8
+const DELIMITER: u8 = 2u8
+const LOWER: u8 = 3u8
+const UPPER: u8 = 4u8
+const LETTER: u8 = 5u8
+const NUMBER: u8 = 6u8
+
+@inline
+fn kind_of(c: u32) -> u8 {
+    if c >= 97u32 && c <= 122u32 { return LOWER }
+    if c >= 65u32 && c <= 90u32 { return UPPER }
+    if c >= 48u32 && c <= 57u32 { return NUMBER }
+    if c == 32u32 || c == 9u32 || c == 10u32 || c == 12u32 || c == 13u32 { return WHITE }
+    if c == 47u32 || c == 44u32 || c == 58u32 || c == 59u32 || c == 124u32 { return DELIMITER }
+    if c < 128u32 { return OTHER }
+    if std.text.Char.check(c) is .Some(k) && std.text.is_alphabetic(k) { 
+        if lower_of(c) != c { return UPPER }
+        for u in std.text.upper(std.text.from_scalar(c)).chars() { let n: u32 = u; return if n != c { LOWER } else { LETTER } }
+    }
+    if c == 160u32 || c == 0x3000u32 || (c >= 0x2000u32 && c <= 0x200Au32) { WHITE } else { OTHER }
+}
+
+fn lower_of(c: u32) -> u32 {
+    if c >= 65u32 && c <= 90u32 { return c + 32u32 }
+    if c < 192u32 { return c }
+    for k in std.text.lower(std.text.from_scalar(c)).chars() { return k }
+    c
+}
+
+@inline
+fn bonus_of(before: u8, now: u8) -> u8 {
+    if now > DELIMITER {
+        if before == WHITE { return 10u8 }
+        if before == DELIMITER { return 9u8 }
+        if before == OTHER { return 8u8 }
+    }
+    if (before == LOWER && now == UPPER) || (before != NUMBER && now == NUMBER) { return 5u8 }
+    if now == WHITE { 10u8 } else if now == OTHER { 8u8 } else { 0u8 }
+}
+
+fn Finder.atoms(mut f: Finder, query: str) -> Vec<Atom> {
+    let atoms: Vec<Atom> = []
+    // A space after a backslash is part of the word.
+    let words: Vec<str> = []
+    let word: str = ""
+    for part in query.split(" ") {
+        if part.ends_with("\\") { word = "$word${cut(part, 0u64, part.len() - 1u64)} "; continue }
+        words.push("$word$part")
+        word = ""
+    }
+    if word.len() > 0u64 { words.push(move word) }
+    for w in words {
+        let text = w.clone()
+        let inverse = false
+        let kind: Kind = .Fuzzy
+        if text.starts_with("!") { inverse = true; text = cut(text, 1u64, text.len()) } else if text.starts_with("\\!") { text = cut(text, 1u64, text.len()) }
+        if text.starts_with("^") { kind = .Prefix; text = cut(text, 1u64, text.len()) }
+        else if text.starts_with("'") { kind = .Substring; text = cut(text, 1u64, text.len()) }
+        else if text.starts_with("\\^") || text.starts_with("\\'") { text = cut(text, 1u64, text.len()) }
+        if text.ends_with("\\$$") { text = "${cut(text, 0u64, text.len() - 2u64)}$$" }
+        else if text.ends_with("$$") { kind = if kind == .Fuzzy { .Postfix } else { .Exact }; text = cut(text, 0u64, text.len() - 1u64) }
+        // What a word must not have is always looked for as it is written.
+        if inverse && kind == .Fuzzy { kind = .Substring }
+        let needle: Vec<u32> = []
+        let plain = true
+        for c in text.chars() { let n: u32 = c; if f.bare(n) != n { plain = false }; needle.push(lower_of(c)) }
+        if needle.len() > 0u64 { atoms.push(Atom { needle: move needle, kind, inverse, plain }) }
+    }
+    atoms
+}
+
+fn is_ascii_bytes(bytes: [u8]) -> bool { for b in bytes { if b >= 128u8 { return false } }; true }
+
+/// Whether the letters may be there, in order. It rules out most texts without preparing anything.
+fn may_match(bytes: [u8], needle: [u32]) -> bool {
+    let i: u64 = 0u64
+    for c in needle {
+        // Other letters are only checked later.
+        if c >= 128u32 { return !is_ascii_bytes(bytes) }
+        let low = c.to_u8()
+        let up = if c >= 97u32 && c <= 122u32 { low - 32u8 } else { low }
+        while i < bytes.len() && bytes[i] != low && bytes[i] != up { i += 1u64 }
+        if i == bytes.len() { return !is_ascii_bytes(bytes) }
+        i += 1u64
+    }
+    true
+}
+
+/// Split the text in characters, with the points each one gives for where it is. `plain` takes
+/// the accents away. Letters with several parts count as their first one.
+fn Finder.prepare(mut f: Finder, hay: str, plain: bool) {
+    f.chars.clear()
+    f.bonus.clear()
+    f.plain = plain
+    f.ascii = is_ascii(hay)
+    let before = WHITE
+    if f.ascii {
+        for i in 0u64..hay.len() {
+            let c = hay.byte(i).to_u32()
+            // Windows ends its lines with two characters that count as one.
+            if c == 10u32 && i > 0u64 && hay.byte(i - 1u64) == 13u8 { continue }
+            let now = kind_of(c)
+            f.chars.push(if now == UPPER { c + 32u32 } else { c })
+            f.bonus.push(bonus_of(before, now))
+            before = now
+        }
+        return
+    }
+    f.kinds.clear()
+    let at: u64 = 0u64
+    while at < hay.len() {
+        let next = std.text.next_grapheme(hay, at)
+        for k in hay[at..next].chars() {
+            let c: u32 = k
+            let now = kind_of(c)
+            f.chars.push(lower_of(if plain { f.bare(c) } else { c }))
+            f.bonus.push(bonus_of(before, now))
+            f.kinds.push(now)
+            before = now
+            break
+        }
+        at = next
+    }
+}
+
+/// The letter without its accent.
+fn Finder.bare(mut f: Finder, c: u32) -> u32 {
+    if c < 192u32 || c > 0x2184u32 { return c }
+    if f.accents.len() == 0u64 { for k in ACCENTS.chars() { let n: u32 = k; f.accents.push(n) } }
+    let low: u64 = 0u64
+    let high = f.accents.len() / 2u64
+    while low < high {
+        let mid = (low + high) / 2u64
+        if f.accents[mid * 2u64] < c { low = mid + 1u64 } else { high = mid }
+    }
+    if low * 2u64 < f.accents.len() && f.accents[low * 2u64] == c { f.accents[low * 2u64 + 1u64] } else { c }
+}
+
+/// The best place for a single letter. As in nucleo, in a text that is not all ASCII only the
+/// first one looks at what is before it, and the others at the one found before.
+fn Finder.one(f: Finder, c: u32) -> i32 {
+    let best: i32 = -1i32
+    let before: u8 = 255u8
+    for i in 0u64..f.chars.len() {
+        if f.chars[i] != c { continue }
+        let b = f.bonus[i]
+        if !f.ascii {
+            if before != 255u8 { b = bonus_of(before, f.kinds[i]) }
+            before = f.kinds[i]
+        }
+        best = std.num.max(best, MATCH + b.to_i32() * 2i32)
+        if b >= 10u8 { break }
+    }
+    best
+}
+
+fn Finder.at(f: Finder, needle: [u32], from: u64) -> bool {
+    if from + needle.len() > f.chars.len() { return false }
+    for i in 0u64..needle.len() { if f.chars[from + i] != needle[i] { return false } }
+    true
+}
+
+/// The points of a match without gaps.
+fn Finder.together(f: Finder, from: u64, n: u64) -> i32 {
+    let first = f.bonus[from].to_i32()
+    let score = MATCH + first * 2i32
+    for i in from + 1u64..from + n {
+        let b = f.bonus[i].to_i32()
+        if b >= BOUNDARY && b > first { first = b }
+        score += MATCH + std.num.max(std.num.max(b, first), CONSECUTIVE)
+    }
+    score
+}
+
+/// The best way to find the letters in order, or a negative number.
+fn Finder.fuzzy(mut f: Finder, needle: [u32]) -> i32 {
+    let m = needle.len()
+    let n = f.chars.len()
+    if m > n { return -1i32 }
+    f.offs.clear()
+    let i: u64 = 0u64
+    for c in needle {
+        while i < n && f.chars[i] != c { i += 1u64 }
+        if i == n { return -1i32 }
+        f.offs.push(i)
+        i += 1u64
+    }
+    let start = f.offs[0u64]
+    let end = n
+    while f.chars[end - 1u64] != needle[m - 1u64] { end -= 1u64 }
+    if f.now.len() < n + 1u64 {
+        f.now = Vec.filled(n + 1u64, 0i32)
+        f.next = Vec.filled(n + 1u64, 0i32)
+        f.run_now = Vec.filled(n + 1u64, 0i32)
+        f.run_next = Vec.filled(n + 1u64, 0i32)
+    }
+    for j in start..end {
+        let hit = f.chars[j] == needle[0]
+        let b = f.bonus[j].to_i32()
+        f.now[j] = if hit { b * 2i32 + MATCH } else { 0i32 }
+        // Minus one says that the letter is not here.
+        f.run_now[j] = if hit { b } else { -1i32 }
+    }
+    for r in 1u64..m {
+        let gap: i32 = 0i32
+        let last_gap: i32 = 0i32
+        let last: i32 = 0i32
+        let wanted = needle[r]
+        let first = f.offs[r]
+        for j in f.offs[r - 1u64]..end - 1u64 {
+            gap = std.num.max(std.num.max(last - GAP, last_gap - GAP_MORE), 0i32)
+            let here = f.now[j]
+            if j + 1u64 >= first {
+                if f.chars[j + 1u64] == wanted {
+                    let b = f.bonus[j + 1u64].to_i32()
+                    let run = f.run_now[j]
+                    let skip = gap + b
+                    f.next[j + 1u64] = skip + MATCH
+                    f.run_next[j + 1u64] = b
+                    if run >= 0i32 {
+                        run = std.num.max(run, CONSECUTIVE)
+                        if b >= BOUNDARY && b > run { run = b }
+                        let joined = here + std.num.max(run, b)
+                        if joined > skip { f.next[j + 1u64] = joined + MATCH; f.run_next[j + 1u64] = run }
+                    }
+                } else { f.next[j + 1u64] = 0i32; f.run_next[j + 1u64] = -1i32 }
+            }
+            last_gap = gap
+            last = here
+        }
+        std.mem.swap(mut f.now, mut f.next)
+        std.mem.swap(mut f.run_now, mut f.run_next)
+    }
+    let best: i32 = 0i32
+    for j in f.offs[m - 1u64]..end { best = std.num.max(best, f.now[j]) }
+    best
+}
+
+fn Finder.score(mut f: Finder, a: Atom) -> i32 {
+    let n = a.needle.len()
+    if n == 1u64 && (a.kind == .Fuzzy || a.kind == .Substring) { return f.one(a.needle[0]) }
+    let len = f.chars.len()
+    match a.kind {
+        .Fuzzy => f.fuzzy(a.needle.view_of())
+        .Exact => if n == len && f.at(a.needle.view_of(), 0u64) { f.together(0u64, n) } else { -1i32 }
+        .Prefix => if f.at(a.needle.view_of(), 0u64) { f.together(0u64, n) } else { -1i32 }
+        .Postfix => if n <= len && f.at(a.needle.view_of(), len - n) { f.together(len - n, n) } else { -1i32 }
+        .Substring => {
+            let best: i32 = -1i32
+            if n <= len { for i in 0u64..len - n + 1u64 { if f.at(a.needle.view_of(), i) { best = std.num.max(best, f.together(i, n)) } } }
+            best
+        }
+    }
+}
+
+@derive(Eq, Ord, Copy) struct Found { less: i64, chars: u64, at: u64 }
+
+/// The positions of the texts that match, best first: more points, then shorter, then earlier.
+pub fn Finder.rank(mut f: Finder, query: str, hays: [str], limit: u64) -> Vec<u64> {
+    let atoms = f.atoms(query)
+    let found: Vec<Found> = []
+    for i in 0u64..hays.len() {
+        let points: i64 = 0i64
+        let out = false
+        for a in atoms { if !a.inverse && !may_match(hays[i], a.needle.view_of()) { out = true; break } }
+        if out { continue }
+        let ready = false
+        for a in atoms {
+            if !ready || (!f.ascii && f.plain != a.plain) { f.prepare(hays[i], a.plain); ready = true }
+            let score = f.score(a)
+            if (score < 0i32) != a.inverse { out = true; break }
+            if !a.inverse { points += score.to_i64() }
+        }
+        if !out { found.push(Found { less: 0i64 - points, chars: f.chars.len(), at: i }) }
+    }
+    found.sort()
+    let places: Vec<u64> = []
+    for x in found { if limit == 0u64 || places.len() < limit { places.push(x.at) } }
+    places
+}
+
+test "finder: words of a text come before words after a slash, as in nucleo" {
+    let f = Finder {}
+    let hays: [str; 5] = ["https://ejemplo.test/proyecto/20", "memoria proyecto entrega 67", "nada", "prosa y ecto", "Proyecto"]
+    assert f.rank("proyecto", hays, 0u64) == [4u64, 1u64, 3u64, 0u64]
+    assert f.rank("proyecto !memoria", hays, 0u64) == [4u64, 3u64, 0u64]
+    assert f.rank("^mem 67$$", hays, 0u64) == [1u64]
+    assert f.rank("'ecto", hays, 2u64) == [3u64, 4u64]
+    assert f.rank("zz", hays, 0u64).len() == 0u64
+}

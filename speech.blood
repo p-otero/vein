@@ -1,0 +1,504 @@
+/// What screen readers and other assistive programs know about the window (UI Automation).
+///
+/// After each paint the things in the window are written in a table, in memory Windows can reach.
+/// The functions below answer from it. They run in the thread of the window, between messages.
+namespace vein
+
+shareable extern service Uia {
+    fn answer(h: u64, w: u64, l: i64, provider: u64) -> i64 = "UiaReturnRawElementProvider";
+    fn host(h: u64, out: u64) -> i32 = "UiaHostProviderFromHwnd";
+    fn raise(provider: u64, event: i32) -> i32 = "UiaRaiseAutomationEvent";
+    fn changed(provider: u64, how: i32, id: u64, n: i32) -> i32 = "UiaRaiseStructureChangedEvent";
+    fn listening() -> i32 = "UiaClientsAreListening";
+    fn array(kind: u16, from: i32, n: u32) -> u64 = "SafeArrayCreateVector";
+    fn put_number(a: u64, @ptr i: [i32], @ptr v: [i32]) -> i32 = "SafeArrayPutElement";
+    fn put_object(a: u64, @ptr i: [i32], v: u64) -> i32 = "SafeArrayPutElement";
+    fn string(from: u64, n: u32) -> u64 = "SysAllocStringLen";
+    fn text_units(t: u64) -> i32 = "lstrlenW";
+    fn place_of(h: u64, @ptr mut r: [i32]) -> i32 = "GetWindowRect";
+    fn data(h: u64, which: i32) -> u64 = "GetWindowLongPtrW";
+    fn set_data(h: u64, which: i32, v: u64) -> u64 = "SetWindowLongPtrW";
+    fn drop(heap: u64, flags: u32, at: u64) -> i32 = "HeapFree";
+    @c_symbol("vein_uia_query") fn f_query() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("vein_uia_keep") fn f_keep() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("vein_uia_release") fn f_release() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("vein_uia_options") fn f_options() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("vein_uia_pattern") fn f_pattern() -> std.ffi.CFn<fn(u64, i32, u64) -> i32>;
+    @c_symbol("vein_uia_property") fn f_property() -> std.ffi.CFn<fn(u64, i32, u64) -> i32>;
+    @c_symbol("vein_uia_host") fn f_host() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("vein_uia_navigate") fn f_navigate() -> std.ffi.CFn<fn(u64, i32, u64) -> i32>;
+    @c_symbol("vein_uia_id") fn f_id() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("vein_uia_bounds") fn f_bounds() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("vein_uia_nothing") fn f_nothing() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("vein_uia_root") fn f_root() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("vein_uia_point") fn f_point() -> std.ffi.CFn<fn(u64, f64, f64, u64) -> i32>;
+    @c_symbol("vein_uia_focus") fn f_focus() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("vein_uia_invoke") fn f_invoke() -> std.ffi.CFn<fn(u64) -> i32>;
+    @c_symbol("vein_uia_select") fn f_select() -> std.ffi.CFn<fn(u64) -> i32>;
+    @c_symbol("vein_uia_write") fn f_write() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("vein_uia_value") fn f_value() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("vein_uia_no") fn f_no() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("vein_uia_selected") fn f_selected() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("vein_uia_list") fn f_list() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("vein_uia_selection") fn f_selection() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+}
+
+/// What an assistive program asks for: do something with a thing, and write a text in a field.
+pub const TOUCH_MESSAGE: u32 = 0x87FEu32
+pub const WRITE_MESSAGE: u32 = 0x87FDu32
+
+// The numbers of the things there is only one of. Rows and entries of the menu come after them.
+const ROOT_ID: u64 = 1u64
+const LIST_ID: u64 = 4u64
+const MENU_ID: u64 = 5u64
+const ROW_ID: u64 = 1000u64
+const ACTION_ID: u64 = 100000u64
+const FILTER_ID: u64 = 200u64
+const TEXT_ID: u64 = 1000000u64
+
+const SELECTED: u64 = 1u64
+const FOCUSABLE: u64 = 2u64
+const DOES: u64 = 4u64
+const WRITES: u64 = 8u64
+const CHOSEN: u64 = 16u64
+
+// ---- The table ----
+//
+// `cell` is where the table of now is, followed by the functions of each interface.
+// The table: how many things, the one with the focus and whether the window has it; then twelve
+// words for each thing.
+
+const HEAD: u64 = 24u64
+const RECORD: u64 = 96u64
+const FACES: u64 = 7u64
+
+fn word(at: u64) -> u64 needs { Mem } { let v: [u64; 1] = [0u64]; let _ = Mem.read64(mut v, at, 8u64); v[0] }
+fn put(at: u64, v: u64) needs { Mem } { let _ = Mem.write64(at, [v], 8u64) }
+fn put32_at(at: u64, v: u32) needs { Mem } { let _ = Mem.write(at, [(v & 255u32).to_u8(), ((v >> 8u32) & 255u32).to_u8(), ((v >> 16u32) & 255u32).to_u8(), (v >> 24u32).to_u8()], 4u64) }
+
+struct Thing { id: u64, parent: u64, kind: u64, flags: u64, r: Rect, name: str, value: str = "" }
+
+/// The record of a thing, or zero when it is no longer in the window.
+fn record(cell: u64, id: u64) -> u64 needs { Mem } {
+    let t = word(cell)
+    if t == 0u64 { return 0u64 }
+    for i in 0u64..word(t) { let at = t + HEAD + i * RECORD; if word(at) == id { return at } }
+    0u64
+}
+
+// ---- The objects ----
+//
+// An object has two words for each interface (its functions, and where the object starts), then
+// how many hold it, the cell and the number of its thing.
+
+fn whole(this: u64) -> u64 needs { Mem } { word(this + 8u64) }
+fn cell_of(o: u64) -> u64 needs { Mem } { word(o + FACES * 16u64 + 8u64) }
+fn id_of(o: u64) -> u64 needs { Mem } { word(o + FACES * 16u64 + 16u64) }
+fn mine(this: u64) -> u64 needs { Mem } { let o = whole(this); record(cell_of(o), id_of(o)) }
+
+fn object(cell: u64, id: u64) -> u64 needs { Win, Mem } {
+    let o = Win.allocate(Win.heap(), 0u32, FACES * 16u64 + 24u64)
+    if o == 0u64 { return 0u64 }
+    for i in 0u64..FACES { put(o + i * 16u64, word(cell + 16u64 + i * 8u64)); put(o + i * 16u64 + 8u64, o) }
+    put(o + FACES * 16u64, 1u64)
+    put(o + FACES * 16u64 + 8u64, cell)
+    put(o + FACES * 16u64 + 16u64, id)
+    o
+}
+
+const FRAGMENT: u64 = 16u64
+const GONE: i32 = -2147220991i32
+
+fn hand(out: u64, v: u64) -> i32 needs { Mem } { put(out, v); 0i32 }
+
+/// Whether a thing answers to an interface, counted as in the object.
+fn has_face(o: u64, face: u64) -> bool needs { Mem } {
+    if face < 2u64 { return true }
+    let id = id_of(o)
+    if face == 2u64 { return id == ROOT_ID }
+    if face == 6u64 { return id == LIST_ID || id == MENU_ID }
+    let r = record(cell_of(o), id)
+    if r == 0u64 { return false }
+    let flags = word(r + 24u64)
+    (face == 3u64 && (flags & DOES) != 0u64) || (face == 4u64 && (flags & WRITES) != 0u64) || (face == 5u64 && (flags & CHOSEN) != 0u64)
+}
+
+@c_fn("vein_uia_query") fn on_query_face(this: u64, id: u64, out: u64) -> i32 needs { Mem } {
+    let a = word(id)
+    let b = word(id + 8u64)
+    let face: u64 = 99u64
+    if a == 0u64 && b == 0x46000000000000c0u64 { face = 0u64 }
+    if a == 0x433286fdd6dd68d1u64 && b == 0x4cd2a2debe9a6686u64 { face = 0u64 }
+    if a == 0x439c8359f7063da8u64 && b == 0x877d9a29c5bb9792u64 { face = 1u64 }
+    if a == 0x40a9ab8f620ce2a5u64 && b == 0x589b59753cdecb86u64 { face = 2u64 }
+    if a == 0x47a2e18e54fcb24bu64 && b == 0xa29975e7cbecd3b4u64 { face = 3u64 }
+    if a == 0x42016fb3c7935180u64 && b == 0x4af6db3af77d74b1u64 { face = 4u64 }
+    if a == 0x452db2d42acad808u64 && b == 0xb267d11aff9107a4u64 { face = 5u64 }
+    if a == 0x48d43bdffb8b03afu64 && b == 0x68e13b79651a36bdu64 { face = 6u64 }
+    let o = whole(this)
+    if face == 99u64 || !has_face(o, face) { put(out, 0u64); return -2147467262i32 }
+    put(o + FACES * 16u64, word(o + FACES * 16u64) + 1u64)
+    hand(out, o + face * 16u64)
+}
+
+@c_fn("vein_uia_keep") fn on_keep(this: u64) -> u32 needs { Mem } {
+    let at = whole(this) + FACES * 16u64
+    let n = word(at) + 1u64
+    put(at, n)
+    n.to_u32()
+}
+
+@c_fn("vein_uia_release") fn on_release(this: u64) -> u32 needs { Mem, Win, Uia } {
+    let o = whole(this)
+    let n = word(o + FACES * 16u64) - 1u64
+    put(o + FACES * 16u64, n)
+    if n == 0u64 { let _ = Uia.drop(Win.heap(), 0u32, o) }
+    n.to_u32()
+}
+
+// ---- Any thing ----
+
+/// Answered by the program itself, and always in the thread of the window.
+@c_fn("vein_uia_options") fn on_options(this: u64, out: u64) -> i32 needs { Mem } { put32_at(out, 0x21u32); 0i32 }
+
+@c_fn("vein_uia_pattern") fn on_pattern(this: u64, id: i32, out: u64) -> i32 needs { Mem } {
+    let face: u64 = if id == 10000i32 { 3u64 } else if id == 10002i32 { 4u64 } else if id == 10010i32 { 5u64 } else if id == 10001i32 { 6u64 } else { 99u64 }
+    let o = whole(this)
+    if face == 99u64 || !has_face(o, face) { return hand(out, 0u64) }
+    put(o + FACES * 16u64, word(o + FACES * 16u64) + 1u64)
+    hand(out, o + face * 16u64)
+}
+
+fn variant(out: u64, kind: u64, v: u64) -> i32 needs { Mem } { put(out, kind); put(out + 8u64, v); put(out + 16u64, 0u64); 0i32 }
+fn yes_or_no(out: u64, v: bool) -> i32 needs { Mem } { variant(out, 11u64, if v { 65535u64 } else { 0u64 }) }
+
+@c_fn("vein_uia_property") fn on_property(this: u64, id: i32, out: u64) -> i32 needs { Mem, Uia } {
+    let r = mine(this)
+    if r == 0u64 { let _ = variant(out, 0u64, 0u64); return GONE }
+    let flags = word(r + 24u64)
+    if id == 30003i32 { return variant(out, 3u64, word(r + 16u64)) }
+    if id == 30005i32 { return variant(out, 8u64, Uia.string(word(r + 64u64), word(r + 72u64).to_u32())) }
+    if id == 30008i32 { let t = word(cell_of(whole(this))); return yes_or_no(out, word(t + 8u64) == word(r) && word(t + 16u64) != 0u64) }
+    if id == 30009i32 { return yes_or_no(out, (flags & FOCUSABLE) != 0u64) }
+    if id == 30010i32 || id == 30016i32 || id == 30017i32 { return yes_or_no(out, true) }
+    // What the status says is read as soon as it changes.
+    if id == 30135i32 && word(r + 16u64) == 50017u64 { return variant(out, 3u64, 1u64) }
+    variant(out, 0u64, 0u64)
+}
+
+@c_fn("vein_uia_host") fn on_host(this: u64, out: u64) -> i32 needs { Mem, Uia } {
+    let o = whole(this)
+    if id_of(o) != ROOT_ID { return hand(out, 0u64) }
+    Uia.host(word(cell_of(o) + 8u64), out)
+}
+
+fn fragment(cell: u64, id: u64, out: u64) -> i32 needs { Win, Mem } {
+    if id == 0u64 { return hand(out, 0u64) }
+    let o = object(cell, id)
+    hand(out, if o == 0u64 { 0u64 } else { o + FRAGMENT })
+}
+
+@c_fn("vein_uia_navigate") fn on_navigate(this: u64, way: i32, out: u64) -> i32 needs { Win, Mem } {
+    let o = whole(this)
+    let cell = cell_of(o)
+    let id = id_of(o)
+    let r = record(cell, id)
+    if r == 0u64 { let _ = hand(out, 0u64); return GONE }
+    let parent = word(r + 8u64)
+    if way == 0i32 { return fragment(cell, parent, out) }
+    let found: u64 = 0u64
+    let after = false
+    let t = word(cell)
+    for i in 0u64..word(t) {
+        let at = t + HEAD + i * RECORD
+        let one = word(at)
+        let of = word(at + 8u64)
+        if way >= 3i32 { if of == id { found = one; if way == 3i32 { break } }; continue }
+        if of != parent || parent == 0u64 { continue }
+        if way == 1i32 { if after { found = one; break }; if one == id { after = true } }
+        else { if one == id { break }; found = one }
+    }
+    fragment(cell, found, out)
+}
+
+@c_fn("vein_uia_id") fn on_id(this: u64, out: u64) -> i32 needs { Mem, Uia } {
+    let id = id_of(whole(this))
+    if id == ROOT_ID { return hand(out, 0u64) }
+    let a = Uia.array(3u16, 0i32, 2u32)
+    // Three means that the rest only identifies it within the window.
+    let _ = Uia.put_number(a, [0i32], [3i32])
+    let _ = Uia.put_number(a, [1i32], [id.to_i32()])
+    hand(out, a)
+}
+
+@c_fn("vein_uia_bounds") fn on_bounds(this: u64, out: u64) -> i32 needs { Mem } {
+    let r = mine(this)
+    if r == 0u64 { return GONE }
+    let _ = Mem.move_bytes(out, r + 32u64, 32u64)
+    0i32
+}
+
+@c_fn("vein_uia_nothing") fn on_nothing(this: u64, out: u64) -> i32 needs { Mem } { hand(out, 0u64) }
+@c_fn("vein_uia_no") fn on_no(this: u64, out: u64) -> i32 needs { Mem } { put32_at(out, 0u32); 0i32 }
+@c_fn("vein_uia_root") fn on_root(this: u64, out: u64) -> i32 needs { Win, Mem } {
+    let o = object(cell_of(whole(this)), ROOT_ID)
+    hand(out, if o == 0u64 { 0u64 } else { o + FRAGMENT * 2u64 })
+}
+
+// ---- The window ----
+
+@c_fn("vein_uia_point") fn on_point(this: u64, x: f64, y: f64, out: u64) -> i32 needs { Win, Mem } {
+    let cell = cell_of(whole(this))
+    let t = word(cell)
+    let found = ROOT_ID
+    if t != 0u64 {
+        for i in 0u64..word(t) {
+            let at = t + HEAD + i * RECORD
+            let left = std.f64.from_bits(word(at + 32u64))
+            let top = std.f64.from_bits(word(at + 40u64))
+            if x >= left && y >= top && x < left + std.f64.from_bits(word(at + 48u64)) && y < top + std.f64.from_bits(word(at + 56u64)) { found = word(at) }
+        }
+    }
+    fragment(cell, found, out)
+}
+
+@c_fn("vein_uia_focus") fn on_focus(this: u64, out: u64) -> i32 needs { Win, Mem } {
+    let cell = cell_of(whole(this))
+    let t = word(cell)
+    fragment(cell, if t == 0u64 { 0u64 } else { word(t + 8u64) }, out)
+}
+
+// ---- What can be done ----
+
+fn ask_window(this: u64, how: i64) -> i32 needs { Win, Mem } {
+    let o = whole(this)
+    let _ = Win.post(word(cell_of(o) + 8u64), TOUCH_MESSAGE, id_of(o), how)
+    0i32
+}
+
+@c_fn("vein_uia_invoke") fn on_invoke(this: u64) -> i32 needs { Win, Mem } { ask_window(this, 0i64) }
+@c_fn("vein_uia_select") fn on_select(this: u64) -> i32 needs { Win, Mem } { ask_window(this, 1i64) }
+
+@c_fn("vein_uia_write") fn on_write(this: u64, text: u64) -> i32 needs { Win, Mem, Uia } {
+    let bytes = (Uia.text_units(text).to_u64() + 1u64) * 2u64
+    let copy = Win.allocate(Win.heap(), 0u32, bytes)
+    if copy == 0u64 { return -2147024882i32 }
+    let _ = Mem.move_bytes(copy, text, bytes)
+    let o = whole(this)
+    let _ = Win.post(word(cell_of(o) + 8u64), WRITE_MESSAGE, id_of(o), copy.to_i64())
+    0i32
+}
+
+@c_fn("vein_uia_value") fn on_value(this: u64, out: u64) -> i32 needs { Mem, Uia } {
+    let r = mine(this)
+    if r == 0u64 { let _ = hand(out, 0u64); return GONE }
+    hand(out, Uia.string(word(r + 80u64), word(r + 88u64).to_u32()))
+}
+
+@c_fn("vein_uia_selected") fn on_selected(this: u64, out: u64) -> i32 needs { Mem } {
+    let r = mine(this)
+    if r == 0u64 { return GONE }
+    put32_at(out, if (word(r + 24u64) & SELECTED) != 0u64 { 1u32 } else { 0u32 })
+    0i32
+}
+
+@c_fn("vein_uia_list") fn on_list(this: u64, out: u64) -> i32 needs { Win, Mem } {
+    let r = mine(this)
+    if r == 0u64 { let _ = hand(out, 0u64); return GONE }
+    hand(out, object(cell_of(whole(this)), word(r + 8u64)))
+}
+
+@c_fn("vein_uia_selection") fn on_selection(this: u64, out: u64) -> i32 needs { Win, Mem, Uia } {
+    let o = whole(this)
+    let cell = cell_of(o)
+    let t = word(cell)
+    for i in 0u64..word(t) {
+        let at = t + HEAD + i * RECORD
+        if word(at + 8u64) != id_of(o) || (word(at + 24u64) & SELECTED) == 0u64 { continue }
+        let a = Uia.array(13u16, 0i32, 1u32)
+        let one = object(cell, word(at))
+        // The array holds it from now on.
+        let _ = Uia.put_object(a, [0i32], one)
+        let _ = on_release(one)
+        return hand(out, a)
+    }
+    hand(out, Uia.array(13u16, 0i32, 0u32))
+}
+
+// ---- From the program ----
+
+/// Tell the window where to look for its table.
+pub fn speak_for(h: u64) -> u64 needs { Win, Mem, Uia } {
+    let common = [Uia.f_query().raw(), Uia.f_keep().raw(), Uia.f_release().raw()]
+    let faces: Vec<Vec<u64>> = [
+        [Uia.f_options().raw(), Uia.f_pattern().raw(), Uia.f_property().raw(), Uia.f_host().raw()]
+        [Uia.f_navigate().raw(), Uia.f_id().raw(), Uia.f_bounds().raw(), Uia.f_nothing().raw(), Uia.f_select().raw(), Uia.f_root().raw()]
+        [Uia.f_point().raw(), Uia.f_focus().raw()]
+        [Uia.f_invoke().raw()]
+        [Uia.f_write().raw(), Uia.f_value().raw(), Uia.f_no().raw()]
+        [Uia.f_select().raw(), Uia.f_select().raw(), Uia.f_select().raw(), Uia.f_selected().raw(), Uia.f_list().raw()]
+        [Uia.f_selection().raw(), Uia.f_no().raw(), Uia.f_no().raw()]
+    ]
+    let n = 2u64 + FACES
+    for f in faces { n += 3u64 + f.len() }
+    let cell = Win.allocate(Win.heap(), 0u32, n * 8u64)
+    if cell == 0u64 { return 0u64 }
+    put(cell, 0u64)
+    put(cell + 8u64, h)
+    let at = cell + (2u64 + FACES) * 8u64
+    for i in 0u64..FACES {
+        put(cell + 16u64 + i * 8u64, at)
+        for f in common { put(at, f); at += 8u64 }
+        for f in faces[i] { put(at, f); at += 8u64 }
+    }
+    let _ = Uia.set_data(h, -21i32, cell)
+    cell
+}
+
+/// The answer to an assistive program that asks what the window is.
+fn introduce(h: u64, w: u64, l: i64) -> i64 needs { Win, Mem, Uia } {
+    let cell = Uia.data(h, -21i32)
+    if cell == 0u64 || word(cell) == 0u64 { return 0i64 }
+    // Its questions come through COM, and to this thread.
+    let _ = Win.com_start(0u64, 2u32)
+    let o = object(cell, ROOT_ID)
+    if o == 0u64 { return 0i64 }
+    let r = Uia.answer(h, w, l, o)
+    let _ = on_release(o)
+    r
+}
+
+fn act_id(a: Act) -> u64 {
+    match a { .Row(i) => ROW_ID + i, .Action(i) => ACTION_ID + i, .Filter(i) => FILTER_ID + i, .Query => 2u64, .Draft => 3u64, .Actions => 10u64, .SaveDraft => 11u64, .NewSnippet => 12u64, .Download => 13u64, .None => 0u64 }
+}
+
+pub fn act_from(id: u64) -> Act {
+    if id >= ACTION_ID { return .Action(id - ACTION_ID) }
+    if id >= ROW_ID { return .Row(id - ROW_ID) }
+    if id >= FILTER_ID { return .Filter(id - FILTER_ID) }
+    match id { 2u64 => .Query, 3u64 => .Draft, 10u64 => .Actions, 11u64 => .SaveDraft, 12u64 => .NewSnippet, 13u64 => .Download, _ => .None }
+}
+
+/// The things in the window, each one after the one it is in.
+fn things_of(v: Look, l: Launcher) -> Vec<Thing> {
+    let out: Vec<Thing> = [Thing { id: ROOT_ID, parent: 0u64, kind: 50032u64, flags: 0u64, r: rect(0.0, 0.0, WIDTH, HEIGHT), name: "Vein" }]
+    let listed = false
+    // Texts written before the menu belong to what was there before it.
+    let menu = v.hits.len()
+    for i in 0u64..v.hits.len() { if v.hits[i].role == .Menu { menu = i } }
+    let owners: Vec<u64> = []
+    let extra: u64 = 20u64
+    for i in 0u64..v.hits.len() {
+        let h: view Hit = v.hits[i]
+        let id = act_id(h.act)
+        if id == 0u64 { id = extra; extra += 1u64 }
+        let flags: u64 = if h.on && h.role != .Edit { SELECTED } else { 0u64 }
+        let parent = ROOT_ID
+        let kind: u64 = 50020u64
+        match h.role {
+            .Edit => { kind = 50004u64; flags = FOCUSABLE | WRITES }
+            .Button => { kind = 50000u64; flags = DOES }
+            .Option => {
+                if !listed { listed = true; out.push(Thing { id: LIST_ID, parent: ROOT_ID, kind: 50008u64, flags: 0u64, r: v.list, name: "Results" }) }
+                kind = 50007u64
+                parent = LIST_ID
+                flags = flags | DOES | CHOSEN
+            }
+            .Menu => { id = MENU_ID; kind = 50009u64 }
+            .MenuItem => { kind = 50011u64; parent = MENU_ID; flags = flags | DOES | CHOSEN }
+            .Status => kind = 50017u64
+            .Text => {}
+        }
+        owners.push(id)
+        let value: str = if h.act == .Query { l.input.text.clone() } else if h.act == .Draft { l.draft.text.clone() } else { "" }
+        out.push(Thing { id, parent, kind, flags, r: h.r, name: h.label.clone(), value })
+    }
+    for i in 0u64..v.c.said.len() {
+        let s: view Said = v.c.said[i]
+        let x = s.r.x + s.r.w * 0.5
+        let y = s.r.y + s.r.h * 0.5
+        let j = if i < v.menu_said { menu } else { v.hits.len() }
+        let owner: u64 = ROOT_ID
+        let part = true
+        while j > 0u64 {
+            j -= 1u64
+            let h: view Hit = v.hits[j]
+            if !h.r.has(x, y) || h.role == .Menu { continue }
+            if h.role == .Option || h.role == .MenuItem { owner = owners[j]; part = s.text != h.label } else { part = false }
+            break
+        }
+        if part && s.text.len() > 0u64 { out.push(Thing { id: TEXT_ID + i, parent: owner, kind: 50020u64, flags: 0u64, r: s.r, name: s.text.clone() }) }
+    }
+    out
+}
+
+/// Write down what the window shows now, and say what is new.
+pub fn Look.tell(mut v: Look, l: Launcher, h: u64, cell: u64, focused: bool) needs { Win, Mem, Uia } {
+    if cell == 0u64 { return }
+    let things = things_of(v, l)
+    let corner: [i32; 4] = [0i32; 4]
+    let _ = Uia.place_of(h, mut corner)
+    let size = HEAD + things.len() * RECORD
+    let units: Vec<u16> = []
+    let words: Vec<u64> = [things.len(), if l.in_draft { 3u64 } else { 2u64 }, if focused { 1u64 } else { 0u64 }]
+    let chosen: u64 = 0u64
+    let status: str = ""
+    for t in things {
+        if (t.flags & SELECTED) != 0u64 && t.kind != 50000u64 { chosen = t.id }
+        if t.kind == 50017u64 { status = t.name.clone() }
+        words.push(t.id)
+        words.push(t.parent)
+        words.push(t.kind)
+        words.push(t.flags)
+        words.push(std.f64.to_bits(corner[0].to_f64() + (t.r.x * v.c.scale).to_f64()))
+        words.push(std.f64.to_bits(corner[1].to_f64() + (t.r.y * v.c.scale).to_f64()))
+        words.push(std.f64.to_bits((t.r.w * v.c.scale).to_f64()))
+        words.push(std.f64.to_bits((t.r.h * v.c.scale).to_f64()))
+        for s in 0u64..2u64 {
+            let w = if s == 0u64 { wide(t.name) } else { wide(t.value) }
+            words.push(size + units.len() * 2u64)
+            words.push(w.len() - 1u64)
+            for u in w { units.push(u) }
+        }
+    }
+    let table = Win.allocate(Win.heap(), 0u32, size + units.len() * 2u64)
+    if table == 0u64 { return }
+    for i in 0u64..things.len() {
+        let at = 3u64 + i * 12u64
+        words[at + 8u64] = words[at + 8u64] + table
+        words[at + 10u64] = words[at + 10u64] + table
+    }
+    let _ = Mem.write64(table, words.view_of(), size)
+    let _ = Mem.write16(table + size, units.view_of(), units.len() * 2u64)
+    let old = word(cell)
+    put(cell, table)
+    if old != 0u64 { let _ = Uia.drop(Win.heap(), 0u32, old) }
+    if Uia.listening() == 0i32 { return }
+    let now = "$chosen ${things.len()} $status $focused"
+    let name: str = ""
+    for t in things { if t.id == chosen { name = t.name.clone() } }
+    if now == v.told && name == v.told_name { return }
+    if status != v.told_status { raise(cell, STATUS_EVENT, status_id(things)); v.told_status = move status }
+    if focused && !v.told.ends_with(" true") { raise(cell, 20005i32, 2u64) }
+    let root = object(cell, ROOT_ID)
+    if root != 0u64 { let _ = Uia.changed(root, 2i32, 0u64, 0i32); let _ = on_release(root) }
+    if chosen != 0u64 { raise(cell, 20012i32, chosen) }
+    v.told = move now
+    v.told_name = move name
+}
+
+const STATUS_EVENT: i32 = 20024i32
+
+fn status_id(things: Vec<Thing>) -> u64 { for t in things { if t.kind == 50017u64 { return t.id } }; ROOT_ID }
+
+fn raise(cell: u64, event: i32, id: u64) needs { Win, Mem, Uia } {
+    let o = object(cell, id)
+    if o != 0u64 { let _ = Uia.raise(o, event); let _ = on_release(o) }
+}
+
+/// A text that an assistive program wrote.
+pub fn written(at: u64) -> str needs { Win, Mem, Uia } {
+    let text = text_at(at)
+    let _ = Uia.drop(Win.heap(), 0u32, at)
+    text
+}

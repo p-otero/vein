@@ -1,0 +1,294 @@
+/// Text the launcher shows: one-line titles, dates, sizes and shortcuts. And the text fields.
+namespace vein
+
+const MINUTE: i64 = 60000i64
+const HOUR: i64 = 3600000i64
+const TITLE_CHARS: u64 = 120u64
+
+/// Current time and what to add to UTC to get local time.
+@derive(Copy) pub struct Moment { now: i64, offset: i64 }
+
+fn div_floor(a: i64, b: i64) -> i64 { let q = a / b; if a % b < 0i64 { q - 1i64 } else { q } }
+
+pub fn Moment.today(m: Moment) -> i64 { div_floor(m.now + m.offset, DAY) * DAY - m.offset }
+
+fn two(n: i64) -> str { if n < 10i64 { "0$n" } else { "$n" } }
+
+/// `14:05`, `Yesterday 14:05` or `2026-12-22 14:05` in local time.
+pub fn Moment.describe(m: Moment, at: i64) -> str {
+    let local = at + m.offset
+    let day = div_floor(local, DAY)
+    let minutes = (local - day * DAY) / MINUTE
+    let time = "${two(minutes / 60i64)}:${two(minutes % 60i64)}"
+    let ago = div_floor(m.now + m.offset, DAY) - day
+    if ago <= 0i64 { return time }
+    if ago == 1i64 { return "Yesterday $time" }
+    // Gregorian date of a day counted from 1970-01-01 (Howard Hinnant's algorithm).
+    let shifted = day + 719468i64
+    let era = div_floor(shifted, 146097i64)
+    let doe = shifted - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let month = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let year = yoe + era * 400i64 + if month <= 2i64 { 1i64 } else { 0i64 }
+    "$year-${two(month)}-${two(d)} $time"
+}
+
+/// The first line of a text that is not empty, short enough for a list row.
+pub fn one_line(text: str) -> str {
+    let at: u64 = 0u64
+    while at < text.len() {
+        let end = at
+        while end < text.len() && text.byte(end) != 10u8 { end += 1u64 }
+        let line: str = cut(text, at, end).trim()
+        if line.len() > 0u64 {
+            let out = std.text.Builder.new()
+            let count: u64 = 0u64
+            for c in line.chars() {
+                if count == TITLE_CHARS { break }
+                let n: u32 = c
+                if n < 32u32 || (n >= 127u32 && n < 160u32) { out.push_str(" ") } else { out.push_char(c) }
+                count += 1u64
+            }
+            return out.finish()
+        }
+        at = end + 1u64
+    }
+    "(blank)"
+}
+
+pub fn clip_title(c: Clip) -> str {
+    if c.kind != .Image { return one_line(c.text) }
+    if c.image_text is .Some(found) && found.len() > 0u64 { return "Image · ${one_line(found)}" }
+    "Image ${c.width} × ${c.height}"
+}
+
+pub fn byte_size(bytes: i64) -> str {
+    if bytes < 1024i64 { return "$bytes B" }
+    let unit = if bytes < 1048576i64 { 1024i64 } else { 1048576i64 }
+    let tenths = (bytes * 10i64 + unit / 2i64) / unit
+    "${tenths / 10i64}.${tenths % 10i64} ${if unit == 1024i64 { "KB" } else { "MB" }}"
+}
+
+/// `1 word`, `2 words`.
+pub fn count_of(amount: i64, noun: str) -> str { if amount == 1i64 { "1 $noun" } else { "$amount ${noun}s" } }
+
+/// A folder without the part every path of the user shares: `~\Documents`.
+pub fn short_folder(folder: str, home: str) -> str {
+    if home.len() > 0u64 && folder.starts_with(home) && (folder.len() == home.len() || folder.byte(home.len()) == 92u8) { return "~${cut(folder, home.len(), folder.len())}" }
+    folder.clone()
+}
+
+/// Initial used while the icon of an application loads.
+pub fn initial(title: str) -> str {
+    for c in title.chars() { if !std.text.is_whitespace(c) { return std.text.upper(std.text.from_scalar(c)) } }
+    "?"
+}
+
+/// The last part of a path.
+pub fn file_name(path: str) -> str {
+    let at = path.len()
+    while at > 0u64 && path.byte(at - 1u64) != 92u8 { at -= 1u64 }
+    cut(path, at, path.len())
+}
+
+pub fn folder_of(path: str) -> str {
+    let at = path.len()
+    while at > 0u64 && path.byte(at - 1u64) != 92u8 { at -= 1u64 }
+    if at == 0u64 { "" } else { cut(path, 0u64, at - 1u64) }
+}
+
+pub fn is_ascii(text: str) -> bool {
+    for i in 0u64..text.len() { if text.byte(i) >= 128u8 { return false } }
+    true
+}
+
+// ---- Text fields ----
+
+/// A text being written. `caret` and `anchor` are the ends of the selection, in bytes.
+pub struct Field {
+    text: str = ""
+    caret: u64 = 0u64
+    anchor: u64 = 0u64
+    lines: bool = false
+    /// Texts to go back to with `Ctrl+Z`, and forward with `Ctrl+Y`.
+    undo: Vec<(str, u64)> = []
+    redo: Vec<(str, u64)> = []
+    /// Whether the next letter belongs to the same change as the last one.
+    typing: bool = false
+}
+
+pub fn Field.of(text: str, lines: bool) -> Field { Field { text: text.clone(), caret: text.len(), anchor: text.len(), lines } }
+
+pub fn Field.from(f: Field) -> u64 { std.num.min(f.caret, f.anchor) }
+pub fn Field.to(f: Field) -> u64 { std.num.max(f.caret, f.anchor) }
+pub fn Field.selected(f: Field) -> str { cut(f.text, f.from(), f.to()) }
+
+fn Field.remember(mut f: Field, typing: bool) {
+    if !(typing && f.typing) {
+        f.undo.push((f.text.clone(), f.caret))
+        if f.undo.len() > 100u64 { let _ = try f.undo.remove(0u64) }
+    }
+    f.redo.clear()
+    f.typing = typing
+}
+
+/// Put a text in the place of the selection.
+pub fn Field.insert(mut f: Field, added: str, typing: bool) {
+    f.remember(typing)
+    let clean = if f.lines { added.replace("\r\n", "\n") } else { added.replace("\r\n", " ").replace("\n", " ") }
+    let from = f.from()
+    f.text = "${cut(f.text, 0u64, from)}$clean${cut(f.text, f.to(), f.text.len())}"
+    f.caret = from + clean.len()
+    f.anchor = f.caret
+}
+
+fn left_of(t: str, at: u64) -> u64 {
+    if at == 0u64 { return 0u64 }
+    let i = at - 1u64
+    while i > 0u64 && (t.byte(i) & 192u8) == 128u8 { i -= 1u64 }
+    i
+}
+
+fn right_of(t: str, at: u64) -> u64 {
+    if at >= t.len() { return t.len() }
+    let i = at + 1u64
+    while i < t.len() && (t.byte(i) & 192u8) == 128u8 { i += 1u64 }
+    i
+}
+
+/// 0 for spaces, 1 for letters and digits, 2 for the rest.
+fn class_at(t: str, at: u64) -> u32 {
+    let c = std.text.Char.check(t.scalar_at(at)) ?? std.text.Char(63u32)
+    if std.text.is_whitespace(c) { 0u32 } else if std.text.is_alphanumeric(c) || c == 95u32 { 1u32 } else { 2u32 }
+}
+
+fn word_left(t: str, at: u64) -> u64 {
+    let i = at
+    while i > 0u64 && class_at(t, left_of(t, i)) == 0u32 { i = left_of(t, i) }
+    if i == 0u64 { return 0u64 }
+    let kind = class_at(t, left_of(t, i))
+    while i > 0u64 && class_at(t, left_of(t, i)) == kind { i = left_of(t, i) }
+    i
+}
+
+fn word_right(t: str, at: u64) -> u64 {
+    if at >= t.len() { return t.len() }
+    let i = at
+    let kind = class_at(t, i)
+    while i < t.len() && class_at(t, i) == kind { i = right_of(t, i) }
+    while i < t.len() && class_at(t, i) == 0u32 && t.byte(i) != 10u8 { i = right_of(t, i) }
+    i
+}
+
+/// Double click.
+pub fn Field.select_word(mut f: Field, at: u64) {
+    if f.text.len() == 0u64 { return }
+    let i = if at >= f.text.len() { left_of(f.text, f.text.len()) } else { at }
+    let kind = class_at(f.text, i)
+    let from = i
+    while from > 0u64 && class_at(f.text, left_of(f.text, from)) == kind { from = left_of(f.text, from) }
+    let to = i
+    while to < f.text.len() && class_at(f.text, to) == kind { to = right_of(f.text, to) }
+    f.anchor = from
+    f.caret = to
+}
+
+fn line_start(t: str, at: u64) -> u64 { let i = at; while i > 0u64 && t.byte(i - 1u64) != 10u8 { i -= 1u64 }; i }
+fn line_end(t: str, at: u64) -> u64 { let i = at; while i < t.len() && t.byte(i) != 10u8 { i += 1u64 }; i }
+
+pub fn Field.move_to(mut f: Field, at: u64, extend: bool) {
+    f.caret = at
+    if !extend { f.anchor = at }
+    f.typing = false
+}
+
+fn Field.erase(mut f: Field, to: u64) -> bool {
+    if f.caret == f.anchor { f.anchor = to }
+    if f.caret == f.anchor { return false }
+    let typing = f.typing
+    f.insert("", typing)
+    true
+}
+
+pub enum FieldEvent { Unused, Moved, Changed, Copy, Cut, Paste }
+
+const VK_BACK: u32 = 8u32
+const VK_TAB: u32 = 9u32
+const VK_ENTER: u32 = 13u32
+const VK_ESCAPE: u32 = 27u32
+const VK_PAGE_UP: u32 = 33u32
+const VK_PAGE_DOWN: u32 = 34u32
+const VK_END: u32 = 35u32
+const VK_HOME: u32 = 36u32
+const VK_LEFT: u32 = 37u32
+const VK_UP: u32 = 38u32
+const VK_RIGHT: u32 = 39u32
+const VK_DOWN: u32 = 40u32
+const VK_INSERT: u32 = 45u32
+const VK_DELETE: u32 = 46u32
+
+/// What a key does in a field. `Up` and `Down` need to know where lines break, so they are not here.
+pub fn Field.key(mut f: Field, vk: u32, ctrl: bool, shift: bool) -> FieldEvent {
+    if ctrl {
+        if vk == 65u32 { f.anchor = 0u64; f.caret = f.text.len(); return .Moved }
+        if vk == 67u32 || vk == VK_INSERT { return .Copy }
+        if vk == 88u32 { return .Cut }
+        if vk == 86u32 { return .Paste }
+        if vk == 90u32 && !shift { return f.travel(true) }
+        if vk == 89u32 || vk == 90u32 { return f.travel(false) }
+    }
+    if vk == VK_INSERT && shift { return .Paste }
+    if vk == VK_DELETE && shift && !ctrl { return .Cut }
+    if vk == VK_LEFT {
+        let to = if ctrl { word_left(f.text, f.caret) } else if !shift && f.caret != f.anchor { f.from() } else { left_of(f.text, f.caret) }
+        f.move_to(to, shift)
+        return .Moved
+    }
+    if vk == VK_RIGHT {
+        let to = if ctrl { word_right(f.text, f.caret) } else if !shift && f.caret != f.anchor { f.to() } else { right_of(f.text, f.caret) }
+        f.move_to(to, shift)
+        return .Moved
+    }
+    if vk == VK_HOME { f.move_to(if ctrl { 0u64 } else { line_start(f.text, f.caret) }, shift); return .Moved }
+    if vk == VK_END { f.move_to(if ctrl { f.text.len() } else { line_end(f.text, f.caret) }, shift); return .Moved }
+    if vk == VK_BACK { return if f.erase(if ctrl { word_left(f.text, f.caret) } else { left_of(f.text, f.caret) }) { .Changed } else { .Moved } }
+    if vk == VK_DELETE { return if f.erase(if ctrl { word_right(f.text, f.caret) } else { right_of(f.text, f.caret) }) { .Changed } else { .Moved } }
+    if vk == VK_ENTER && f.lines { f.insert("\n", false); return .Changed }
+    .Unused
+}
+
+fn Field.travel(mut f: Field, back: bool) -> FieldEvent {
+    let now = (f.text.clone(), f.caret)
+    let to: Option<(str, u64)> = if back { try { .Some(f.undo.pop()?) } catch { _ => .None } } else { try { .Some(f.redo.pop()?) } catch { _ => .None } }
+    if move to is .Some(state) {
+        if back { f.redo.push(move now) } else { f.undo.push(move now) }
+        let (text, caret) = move state
+        f.text = move text
+        f.caret = caret
+        f.anchor = caret
+        f.typing = false
+        return .Changed
+    }
+    .Moved
+}
+
+/// Turn a key press into a global shortcut, by the position of the key and what it types.
+///
+/// `typed` is what the key types on the current keyboard, so `Ctrl+Ñ` is stored as
+/// `control+Semicolon` and shown as the user knows it. It needs at least one modifier.
+pub fn shortcut_from_key(code: str, typed: u32, ctrl: bool, alt: bool, shift: bool, win: bool) -> Option<Hotkey> {
+    if code.len() == 0u64 || !(ctrl || alt || shift || win) { return .None }
+    let canonical: str = ""
+    let display: str = ""
+    if ctrl { canonical = "control+"; display = "Ctrl+" }
+    if alt { canonical = "${canonical}alt+"; display = "${display}Alt+" }
+    if shift { canonical = "${canonical}shift+"; display = "${display}Shift+" }
+    if win { canonical = "${canonical}super+"; display = "${display}Win+" }
+    let name = code.clone()
+    if typed > 32u32 && typed != 127u32 { name = std.text.upper(std.text.from_scalar(typed)) }
+    else { for start in ["Key", "Digit", "Arrow"] { if code.starts_with(start) { name = cut(code, start.len(), code.len()); break } } }
+    .Some(Hotkey { canonical: "$canonical$code", display: "$display$name" })
+}

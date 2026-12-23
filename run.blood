@@ -1,0 +1,863 @@
+/// Everything around the launcher: the windows, what Windows says, and what is done elsewhere.
+namespace vein
+
+/// Work for each thread, and what they answer.
+pub enum ImageJob { Preview(i64, str), Copy(str, bool), Keep(Copied, str), Captured(Vec<u8>, bool) }
+pub enum AppJob { Discover, Icons(Vec<IconWanted>) }
+pub enum FileJob { Search(str), Release }
+pub enum TextJob { Read(i64, str), Screen(Vec<u8>), CheckUpdate }
+
+pub struct IconWanted { id: str, name: str, target: str, aumid: bool }
+
+pub enum News {
+    Status(str)
+    Preview(i64, Preview)
+    /// An image ready for the clipboard, and whether to paste it.
+    Bitmap(Vec<u8>, Vec<u8>, bool)
+    /// An image to keep, its size and where it comes from.
+    Image(Vec<u8>, u32, u32, str)
+    /// A capture for the clipboard and the history, as PNG and as `CF_DIB`, and its size.
+    Capture(Vec<u8>, Vec<u8>, u32, u32)
+    Text(str)
+    Apps(Vec<App>)
+    Icon(str, Picture)
+    IconsDone(Vec<str>)
+    Files(str, Vec<FileEntry>, str)
+    ImageTexts(Vec<(i64, str)>)
+    Update(str, str)
+}
+
+pub struct Lanes {
+    images: std.sync.Channel<ImageJob>
+    apps: std.sync.Channel<AppJob>
+    files: std.sync.Channel<FileJob>
+    texts: std.sync.Channel<TextJob>
+    news: std.sync.Channel<News>
+    /// The window that is told when there is something to read.
+    window: u64
+}
+
+pub fn Lanes.tell(k: Lanes, move n: News) needs { Win } {
+    let _ = k.news.try_send(move n)
+    let _ = Win.post(k.window, NEWS_MESSAGE, 0u64, 0i64)
+}
+
+struct Runtime {
+    l: Launcher
+    v: Look
+    db: Database
+    images: str
+    window: u64 = 0u64
+    control: u64
+    shown: bool = false
+    dirty: bool = true
+    quit: bool = false
+    focused: bool = false
+    keys: Hotkeys
+    tray_icon: u64 = 0u64
+    taskbar_message: u32 = 0u32
+    /// When the caret last changed, in units of its period, and how many times since a key.
+    blinks: u32 = 0u32
+    blink_ms: u32 = 530u32
+    /// What the button of the mouse went down on.
+    pressed: Act = .None
+    selecting: bool = false
+    clicked_at: i64 = 0i64
+    clicked_x: f32 = 0.0
+    high: u32 = 0u32
+    hovered: u64 = 0u64
+    /// What assistive programs know about the window.
+    speech: u64 = 0u64
+    /// Whether the launcher has closed and may still be on the screen.
+    closed: bool = false
+    /// The capture that is open.
+    overlay: Option<Overlay> = .None
+    measuring: bool = false
+}
+
+fn zone_offset() -> i64 needs { Win, Uia } {
+    let utc: [u64; 1] = [0u64]
+    Win.system_time(mut utc)
+    let local: [u64; 1] = [0u64]
+    if Win.local_time(utc, mut local) == 0i32 { return 0i64 }
+    (local[0].to_i64() - utc[0].to_i64()) / 10000i64
+}
+
+fn moment() -> Moment needs { Win, std.sys.Clock, Uia } { Moment { now: epoch_millis(), offset: zone_offset() } }
+
+// ---- Doing what the launcher asks for ----
+
+fn Runtime.db_failed(mut r: Runtime, e: DbError) { r.l.status = "The history could not be saved: SQLite error ${e.code}" }
+
+fn Runtime.reload_clips(mut r: Runtime) needs { std.sys.Fs, Sql } fails { DbError } { r.l.set_clips(recent_clips(mut r.db)?) }
+
+fn Runtime.reload_command(mut r: Runtime, key: str) needs { std.sys.Fs, Sql } fails { DbError } {
+    let state = command_state(mut r.db, key)?
+    r.l.set_command(command_at(key), move state)
+}
+
+fn Runtime.reload_apps(mut r: Runtime) needs { std.sys.Fs, Sql, Win, Uia } fails { DbError } {
+    let indexing = r.l.indexing
+    r.l.indexing = false
+    let status = r.l.status.clone()
+    r.l.set_apps(load_apps(mut r.db)?)
+    r.l.status = move status
+    r.l.indexing = indexing
+    r.sync_app_hotkeys()
+}
+
+fn Runtime.image_path(r: Runtime, id: i64) -> str {
+    for c in r.l.all_clips { if c.id == id && c.kind == .Image { return "${r.images}\\${c.hash}.png" } }
+    ""
+}
+
+/// Put a copy of the history on the clipboard. Images are prepared elsewhere and arrive later.
+fn Runtime.copy_clip(mut r: Runtime, k: Lanes, id: i64, paste: bool) needs { std.sys.Fs, std.sys.Clock, Sql, Win, Mem, Uia } fails { DbError } {
+    record_clip_use(mut r.db, id, epoch_millis())?
+    let file = r.image_path(id)
+    if file.len() > 0u64 { let _ = k.images.try_send(.Copy(move file, paste)); return r.reload_clips()? }
+    if full_text(mut r.db, id)? is .Some(text) { r.put_text(text, paste) } else { r.l.say("Clipboard item no longer exists") }
+    r.reload_clips()?
+}
+
+fn Runtime.put_text(mut r: Runtime, text: str, paste: bool) needs { Win, Mem, Uia } {
+    if !write_text(r.control, text) { r.l.say("Windows did not let the clipboard change"); return }
+    if paste { r.paste() } else { r.l.say("Copied") }
+}
+
+fn Runtime.paste(mut r: Runtime) needs { Win, Uia } {
+    let error = paste_into(r.l.previous)
+    if error.len() > 0u64 { r.l.status = "Paste failed: $error. It is on the clipboard" }
+}
+
+fn Runtime.attend(mut r: Runtime, k: Lanes) needs { std.sys.Fs, std.sys.Clock, Sql, Win, Mem, Ocr, Display, Desk, Uia } {
+    while r.l.asks.len() > 0u64 {
+        r.dirty = true
+        for a in std.mem.take(mut r.l.asks) {
+            try { r.run_ask(k, a)? } catch { e => r.db_failed(e) }
+        }
+    }
+    r.closed = false
+}
+
+fn Runtime.run_ask(mut r: Runtime, k: Lanes, a: Ask) needs { std.sys.Fs, std.sys.Clock, Sql, Win, Mem, Ocr, Display, Desk, Uia } fails { DbError } {
+    let now = epoch_millis()
+    match a {
+        .Hide => r.close_window(k)
+        .Launch(id, admin) => r.launch(id, admin)?
+        .OpenUrl(url) => {
+            let error = open_url(url)
+            if error.len() == 0u64 { r.l.hide() } else { r.l.status = "Could not open the browser: $error" }
+        }
+        .OpenFile(path) => {
+            let error = shell_execute(path, "", "", folder_of(path))
+            let name = file_name(path)
+            if error.len() == 0u64 { r.l.hide(); r.l.status = "Opened · $name" } else { r.l.status = "Could not open $name: $error" }
+        }
+        .Reveal(path, hide) => {
+            let error = shell_execute("explorer.exe", "/select,\"$path\"", "", "")
+            if error.len() > 0u64 { r.l.status = move error } else if hide { r.l.hide() } else { r.l.say("Shown in Explorer") }
+        }
+        .Capture(kind) => r.start_capture(kind)
+        .Paste(id) => r.copy_clip(k, id, true)?
+        .CopyClip(id) => r.copy_clip(k, id, false)?
+        .CopyImageText(id) => if image_text(mut r.db, id)? is .Some(text) { if write_text(r.control, text) { r.l.say("Copied the text of the image") } }
+        .TogglePin(id) => { toggle_pinned(mut r.db, id)?; r.reload_clips()? }
+        .MovePin(id, up) => { move_pin(mut r.db, id, up)?; r.reload_clips()? }
+        .SetLabel(id, label) => { set_label(mut r.db, id, label)?; r.reload_clips()? }
+        .DeleteClip(id) => { delete_clip(mut r.db, r.images, id)?; r.reload_clips()? }
+        .ClearUnpinned => {
+            let n: i64 = 0i64
+            for c in r.l.all_clips { if !c.pinned { n += 1i64 } }
+            clear_unpinned(mut r.db, r.images)?
+            r.reload_clips()?
+            r.l.status = "Deleted $n unpinned items"
+        }
+        .ClipToSnippet(id, name) => if full_text(mut r.db, id)? is .Some(text) {
+            let _ = save_snippet(mut r.db, 0i64, name, text, now)?
+            r.l.set_snippets(load_snippets(mut r.db)?)
+            r.l.status = "Saved as snippet · $name"
+        }
+        .CopyText(text) => r.put_text(text, false)
+        .PasteSnippet(id) => r.copy_snippet(id, true)?
+        .CopySnippet(id) => r.copy_snippet(id, false)?
+        .SaveSnippet(id, name, text) => {
+            let _ = save_snippet(mut r.db, id, name, text, now)?
+            r.l.set_snippets(load_snippets(mut r.db)?)
+            r.l.status = "Saved · $name"
+        }
+        .DeleteSnippet(id) => { delete_snippet(mut r.db, id)?; r.l.set_snippets(load_snippets(mut r.db)?) }
+        .CommandAlias(key, alias) => { save_command_alias(mut r.db, key, alias)?; r.reload_command(key)? }
+        .AppAlias(id, alias) => { save_app_alias(mut r.db, id, alias)?; r.reload_apps()? }
+        .CommandUsed(key) => { record_command_use(mut r.db, key, now)?; r.reload_command(key)? }
+        .SetItemHotkey(kind, id, h) => r.set_item_hotkey(kind, id, h)?
+        .ClearItemHotkey(kind, id) => {
+            r.keys.clear(hotkey_slot(kind, id))
+            if kind == .Command { save_command_hotkey(mut r.db, id, Hotkey {})?; r.reload_command(id)? } else { let _ = save_app_hotkey(mut r.db, id, Hotkey {})?; r.reload_apps()? }
+            r.l.say("Shortcut cleared")
+        }
+        .SetLauncherHotkey(h) => {
+            let error = r.keys.set("launcher", h.canonical, .Launcher)
+            if error.len() > 0u64 { r.l.status = "Shortcut unavailable: $error"; return }
+            save_launcher_hotkey(mut r.db, h)?
+            r.l.settings.launcher = Hotkey { canonical: h.canonical.clone(), display: h.display.clone() }
+            r.l.recording = .None
+            r.l.status = "Vein opens with ${h.display}"
+            r.l.refresh()
+        }
+        .SaveSetting(name, value) => save_setting(mut r.db, name, value)?
+        .Ignore(app, ignored) => { set_ignored(mut r.db, app, ignored)?; r.l.set_ignored(load_settings(mut r.db)?.ignored.clone()) }
+        .SearchFiles(query) => { let _ = k.files.try_send(.Search(query.clone())) }
+        .ReleaseFiles => { let _ = k.files.try_send(.Release) }
+        .CheckUpdate => { let _ = k.texts.try_send(.CheckUpdate) }
+        .Icons(ids) => {
+            let wanted: Vec<IconWanted> = []
+            for id in ids { if r.l.app_at(id) is .Some(i) { let app: view App = r.l.apps[i]; wanted.push(IconWanted { id: id.clone(), name: app.name.clone(), target: app.target.clone(), aumid: app.aumid }) } }
+            let _ = k.apps.try_send(.Icons(move wanted))
+        }
+        .LoadPreview(id) => {
+            let file = r.image_path(id)
+            if file.len() > 0u64 { let _ = k.images.try_send(.Preview(id, move file)) }
+            else if full_text(mut r.db, id)? is .Some(text) { r.l.set_preview(id, .Text(first_chars(text, PREVIEW_CHARS.to_u64()))) }
+            else { r.l.set_preview(id, .Failed("Clipboard item no longer exists")) }
+        }
+    }
+}
+
+fn Runtime.copy_snippet(mut r: Runtime, id: i64, paste: bool) needs { std.sys.Fs, Sql, Win, Mem, Uia } fails { DbError } {
+    if use_snippet(mut r.db, id)? is .Some(text) { r.put_text(text, paste) } else { r.l.say("Snippet no longer exists") }
+    r.l.set_snippets(load_snippets(mut r.db)?)
+}
+
+fn Runtime.launch(mut r: Runtime, id: str, admin: bool) needs { std.sys.Fs, std.sys.Clock, Sql, Win, Mem, Uia } fails { DbError } {
+    let .Some(i) = r.l.app_at(id) else { r.l.say("Application is no longer indexed"); return }
+    let name = r.l.apps[i].name.clone()
+    let error = if admin && !r.l.apps[i].supports_admin() { "This application does not support elevation" } else { start_app(r.l.apps[i], admin) }
+    if error.len() > 0u64 { r.l.status = "Could not open $name: $error"; return }
+    r.l.hide()
+    r.l.status = "Opened · $name"
+    record_app_use(mut r.db, id, epoch_millis())?
+    r.reload_apps()?
+}
+
+fn start_app(app: App, admin: bool) -> str needs { Win, Mem, Uia } {
+    let file = if admin { app.path.clone() } else if app.aumid { "shell:AppsFolder\\${app.target}" } else { app.target.clone() }
+    shell_execute(file, app.arguments, if admin { "runas" } else { "open" }, app.folder)
+}
+
+pub fn open_url(url: str) -> str needs { Win, Mem, Uia } {
+    if !url.starts_with("https://") && !url.starts_with("http://") { return "Only web addresses can be opened" }
+    shell_execute(url, "", "", "")
+}
+
+/// Open something as Explorer would. Empty texts mean the default. Returns the error, or nothing.
+pub fn shell_execute(file: str, arguments: str, verb: str, folder: str) -> str needs { Win, Mem, Uia } {
+    let texts: [Vec<u16>; 4] = [wide(verb), wide(file), wide(arguments), wide(folder)]
+    let at: [u64; 4] = [0u64; 4]
+    for i in 0u64..4u64 { if texts[i].len() > 1u64 { at[i] = Mem.address16(texts[i].view_of(), texts[i].view_of(), 0u64) } }
+    let info: [u64; 14] = [0u64; 14]
+    info[0] = 112u64 | (0x500u64 << 32u32)
+    info[2] = at[0]
+    info[3] = at[1]
+    info[4] = at[2]
+    info[5] = at[3]
+    info[6] = 1u64
+    let _ = Win.com_start(0u64, 6u32)
+    let done = Win.execute(mut info)
+    let error = Win.last_error()
+    Win.com_end()
+    // The texts have to live until here.
+    if done != 0i32 || texts[1].len() == 0u64 { return "" }
+    "Windows error $error"
+}
+
+// ---- Shortcuts ----
+
+fn Runtime.set_item_hotkey(mut r: Runtime, kind: RootKind, id: str, h: Hotkey) needs { std.sys.Fs, Sql, Win, Uia } fails { DbError } {
+    if kind == .Application && r.l.app_at(id) is .None { r.l.say("Application is no longer indexed"); return }
+    let slot = hotkey_slot(kind, id)
+    let error = r.keys.set(slot, h.canonical, if kind == .Command { .Command(command_at(id)) } else { .Application(id.clone()) })
+    if error.len() > 0u64 { r.l.status = "Shortcut unavailable: $error"; return }
+    if kind == .Command { save_command_hotkey(mut r.db, id, h)?; r.reload_command(id)? }
+    else {
+        let other = save_app_hotkey(mut r.db, id, h)?
+        r.reload_apps()?
+        if other.len() > 0u64 { r.l.status = "Shortcut already belongs to $other"; return }
+    }
+    r.l.status = "Shortcut · ${h.display}"
+    r.l.recording = .None
+}
+
+/// Applications can go away, or change, when Windows is asked for them again.
+fn Runtime.sync_app_hotkeys(mut r: Runtime) needs { Win, Uia } {
+    if r.measuring { return }
+    let gone: Vec<str> = []
+    for b in r.keys.all { if b.action is .Application(id) { if r.l.app_at(id) is .Some(i) { if r.l.apps[i].hotkey.is_set() { continue } }; gone.push(b.slot.clone()) } }
+    for slot in gone { r.keys.clear(slot) }
+    let wanted: Vec<(str, str)> = []
+    for app in r.l.apps {
+        if !app.hotkey.is_set() { continue }
+        let slot = hotkey_slot(.Application, app.id)
+        let there = false
+        for b in r.keys.all { if b.slot == slot && b.canonical == app.hotkey.canonical { there = true } }
+        if !there { wanted.push((app.id.clone(), app.hotkey.canonical.clone())) }
+    }
+    for w in wanted {
+        let (id, canonical) = w
+        let error = r.keys.set(hotkey_slot(.Application, id), canonical, .Application(id.clone()))
+        if error.len() > 0u64 { r.l.status = "Saved shortcut for $id could not be registered: $error" }
+    }
+}
+
+fn Runtime.register_hotkeys(mut r: Runtime, mode: str) needs { Win, Uia } {
+    let launcher = if mode == "test" { "alt+F12" } else { r.l.settings.launcher.canonical.clone() }
+    if mode != "disabled" && r.keys.set("launcher", launcher, .Launcher).len() > 0u64 {
+        r.l.status = "${r.l.settings.launcher.display} belongs to another application · Ctrl+, chooses another shortcut"
+    }
+    let defs = commands()
+    for i in 0u64..defs.len() {
+        if !r.l.commands[i].hotkey.is_set() { continue }
+        let canonical = r.l.commands[i].hotkey.canonical.clone()
+        let error = r.keys.set(hotkey_slot(.Command, defs[i].key), canonical, .Command(i))
+        if error.len() > 0u64 { r.l.status = "Saved shortcut for ${defs[i].key} could not be registered: $error" }
+    }
+    r.sync_app_hotkeys()
+}
+
+/// The window that is in front, unless it is the launcher.
+fn Runtime.previous(r: Runtime) -> u64 needs { Win, Uia } {
+    let h = Win.foreground()
+    if h == r.window || h == r.control { 0u64 } else { h }
+}
+
+fn Runtime.on_hotkey(mut r: Runtime, k: Lanes, id: i32) needs { std.sys.Fs, std.sys.Clock, Sql, Win, Mem, Ocr, Display, Desk, Uia } {
+    let previous = r.previous()
+    let command: Option<u64> = .None
+    let app: str = ""
+    let toggle = false
+    for b in r.keys.all { if b.id == id { match b.action { .Launcher => toggle = true, .Command(i) => command = .Some(i), .Application(a) => app = a.clone() } } }
+    r.l.time = moment()
+    if toggle { if r.shown && previous == 0u64 { r.l.hide() } else { r.l.show_root(previous); r.open_window() } }
+    if command is .Some(i) {
+        match commands()[i].target {
+            .View(view) => if r.shown && previous == 0u64 && r.l.nav.view == view { r.l.hide() } else { r.l.show_view(view, previous); r.open_window() }
+            // The launcher stays as it is: it may be what the user wants to capture.
+            .Capture(kind) => r.l.asks.push(.Capture(kind))
+        }
+    }
+    if app.len() > 0u64 { r.l.hide(); r.l.asks.push(.Launch(app.clone(), false)) }
+}
+
+// ---- The window ----
+
+fn Runtime.fit(mut r: Runtime) needs { Win, Uia } {
+    let (scale, w, h) = centre(r.window)
+    if r.v.c.scale != scale || r.v.c.width != w || r.v.c.height != h {
+        r.v.c = Canvas.new(w, h, scale)
+        r.v.wrapped_for = ""
+    } else if r.v.c.px.len() == 0u64 { r.v.c.px = Vec.filled((w * h).to_u64(), 0u32) }
+}
+
+fn Runtime.open_window(mut r: Runtime) needs { std.sys.Clock, Win, Mem, Uia } {
+    r.l.time = moment()
+    r.v.caret_on = true
+    r.blinks = 0u32
+    if r.window == 0u64 { r.window = launcher_window(); r.speech = speak_for(r.window) }
+    if !r.shown {
+        r.fit()
+        r.v.mouse_x = -1.0
+        r.v.mouse_y = -1.0
+        // Shown only once it is painted, or it would appear black for a moment.
+        let _ = Win.dwm_set(r.window, 13u32, [1i32], 4u32)
+        let _ = Win.show(r.window, 5i32)
+        r.shown = true
+        r.paint()
+        let _ = Win.dwm_set(r.window, 13u32, [0i32], 4u32)
+    }
+    let _ = Win.set_foreground(r.window)
+    let _ = Win.focus(r.window)
+    r.focused = true
+    r.dirty = true
+}
+
+fn Runtime.close_window(mut r: Runtime, k: Lanes) needs { Win, Uia } {
+    if !r.shown { return }
+    let _ = Win.show(r.window, 0i32)
+    r.shown = false
+    r.closed = true
+    r.selecting = false
+    r.v.c.px = []
+    r.v.wrapped = []
+    r.v.wrapped_for = ""
+    r.v.hits = []
+    r.l.preview = .None
+    give_back_memory()
+}
+
+/// Return to Windows the memory this process has freed but still holds.
+fn give_back_memory() needs { Win, Uia } { let _ = Win.heap_option(0u64, 3i32, [1u32, 0u32], 8u64) }
+
+fn Runtime.paint(mut r: Runtime) needs { Win, Mem, Uia } {
+    r.v.draw(mut r.l)
+    present(r.window, r.v.c)
+    r.v.tell(r.l, r.window, r.speech, r.focused)
+    r.dirty = false
+    r.hovered = r.under()
+    if !r.focused { return }
+    // Where some languages compose letters.
+    let c = Win.ime(r.window)
+    if c != 0u64 {
+        let form: [i32; 7] = [2i32, (r.v.caret_x * r.v.c.scale).to_i32(), (r.v.caret_y * r.v.c.scale).to_i32(), 0i32, 0i32, 0i32, 0i32]
+        let _ = Win.ime_place(c, form)
+        let _ = Win.ime_release(r.window, c)
+    }
+}
+
+/// The thing under the mouse, counted from one.
+fn Runtime.under(r: Runtime) -> u64 {
+    let i = r.v.hits.len()
+    while i > 0u64 {
+        if r.v.hits[i - 1u64].r.has(r.v.mouse_x, r.v.mouse_y) { return i }
+        i -= 1u64
+    }
+    0u64
+}
+
+fn Runtime.act_under(r: Runtime) -> Act { let i = r.under(); if i == 0u64 { .None } else { r.v.hits[i - 1u64].act } }
+
+fn Runtime.on_mouse(mut r: Runtime, m: u32, l: i64) needs { std.sys.Clock, Win, Uia } {
+    r.v.mouse_x = signed16(l).to_f32() / r.v.c.scale
+    r.v.mouse_y = signed16(l >> 16i64).to_f32() / r.v.c.scale
+    if m == 0x200u32 {
+        if r.selecting {
+            if r.pressed == .Draft { let at = r.v.draft_byte(r.l, r.v.mouse_x, r.v.mouse_y); r.l.draft.move_to(at, true) }
+            else { let at = r.v.query_byte(r.l, r.v.mouse_x); r.l.input.move_to(at, true) }
+            r.dirty = true
+        }
+        let act = r.act_under()
+        let _ = Win.set_cursor(Win.cursor(0u64, if act == .Query || act == .Draft { 32513u64 } else { 32512u64 }))
+        if r.under() != r.hovered {
+            r.dirty = true
+            let leave: [u64; 3] = [24u64 | (2u64 << 32u32), r.window, 0u64]
+            let _ = Win.track_mouse(mut leave)
+        }
+        return
+    }
+    if m == 0x201u32 {
+        r.pressed = r.act_under()
+        r.v.caret_on = true
+        r.dirty = true
+        let now = epoch_millis()
+        let double = now - r.clicked_at <= Win.double_click().to_i64() && std.f32.abs(r.v.mouse_x - r.clicked_x) < 4.0
+        r.clicked_at = if double { 0i64 } else { now }
+        r.clicked_x = r.v.mouse_x
+        if r.pressed == .Query {
+            let at = r.v.query_byte(r.l, r.v.mouse_x)
+            r.l.in_draft = false
+            if double { r.l.input.select_word(at) } else { let extend = held(16i32); r.l.input.move_to(at, extend); r.selecting = true }
+        } else if r.pressed == .Draft {
+            let at = r.v.draft_byte(r.l, r.v.mouse_x, r.v.mouse_y)
+            r.l.in_draft = true
+            if double { r.l.draft.select_word(at) } else { let extend = held(16i32); r.l.draft.move_to(at, extend); r.selecting = true }
+        } else if r.pressed == .None && r.v.mouse_y < 48.0 {
+            // The rest of the bar moves the window.
+            let _ = Win.release_capture()
+            let _ = Win.send(r.window, 0xA1u32, 2u64, 0i64)
+            return
+        }
+        let _ = Win.capture(r.window)
+        return
+    }
+    // Things happen when the button is let go over what it was pressed on.
+    let _ = Win.release_capture()
+    r.selecting = false
+    if r.act_under() == r.pressed { let a = r.pressed; r.act(a) }
+}
+
+fn Runtime.act(mut r: Runtime, a: Act) needs { std.sys.Clock, Win, Uia } {
+    r.dirty = true
+    match a {
+        .Row(i) => r.l.click(i)
+        .Action(i) => r.l.execute_action(i)
+        .Filter(i) => r.l.set_filter(i)
+        .Actions => r.l.toggle_actions()
+        .SaveDraft => r.l.save_draft()
+        .NewSnippet => r.l.run_snippet(.New)
+        .Download => r.l.open_download()
+        .None | .Query | .Draft => {}
+    }
+}
+
+fn signed16(v: i64) -> i32 { let n = (v & 65535i64).to_i32(); if n >= 32768i32 { n - 65536i32 } else { n } }
+
+fn Runtime.on_wheel(mut r: Runtime, w: u64) needs { Win, Uia } {
+    let by = 0.0 - signed16((w >> 16u32).to_i64()).to_f32() / 120.0 * 96.0
+    if r.v.pane.has(r.v.mouse_x, r.v.mouse_y) { r.l.preview_scroll = r.l.preview_scroll + by } else { r.l.scroll = r.l.scroll + by }
+    r.dirty = true
+}
+
+// ---- The keyboard ----
+
+fn Runtime.on_key(mut r: Runtime, vk: u32, l: i64) -> bool needs { Win, Mem, Uia } {
+    let right_alt = held(165i32)
+    let key = Key { vk, ctrl: held(17i32) && !right_alt, alt: held(18i32) && !right_alt, shift: held(16i32), win: held(91i32) || held(92i32), repeat: (l & 0x40000000i64) != 0i64 }
+    r.v.caret_on = true
+    r.blinks = 0u32
+    r.dirty = true
+    let recording = !(r.l.recording is .None)
+    // A modifier on its own is not a shortcut yet.
+    if vk == 16u32 || vk == 17u32 || vk == 18u32 || vk == 91u32 || vk == 92u32 { return recording }
+    let chosen: Option<Hotkey> = .None
+    if recording { chosen = shortcut_from_key(key_code(vk, ((l >> 16i64) & 255i64).to_u32()), Win.map_key(vk, 2u32) & 32767u32, key.ctrl, key.alt, key.shift, key.win) }
+    if r.l.on_key(key, chosen) { return true }
+    if key.alt || key.win { return false }
+    let draft = r.l.drafting() && r.l.in_draft
+    if draft && !key.ctrl && (vk == VK_UP || vk == VK_DOWN) {
+        let at = r.v.draft_step(r.l, vk == VK_DOWN)
+        r.l.draft.move_to(at, key.shift)
+        r.l.reveal = true
+        return true
+    }
+    let event = if draft { r.l.draft.key(vk, key.ctrl, key.shift) } else { r.l.input.key(vk, key.ctrl, key.shift) }
+    match event {
+        .Unused => return false
+        .Moved => if draft { r.l.reveal = true }
+        .Changed => r.changed(draft)
+        .Copy | .Cut => {
+            let text = if draft { r.l.draft.selected() } else { r.l.input.selected() }
+            if text.len() > 0u64 && write_text(r.control, text) && event is .Cut { r.insert("", false) }
+        }
+        .Paste => { let text = clipboard_text(); if text.len() > 0u64 { r.insert(text, false) } }
+    }
+    true
+}
+
+fn Runtime.changed(mut r: Runtime, draft: bool) { if draft { r.l.confirming = .None; r.l.reveal = true } else { r.l.on_query() } }
+
+fn Runtime.insert(mut r: Runtime, text: str, typing: bool) {
+    let draft = r.l.drafting() && r.l.in_draft
+    if draft { r.l.draft.insert(text, typing) } else { r.l.input.insert(text, typing) }
+    r.changed(draft)
+    r.dirty = true
+}
+
+fn Runtime.on_char(mut r: Runtime, w: u64) {
+    let c = w.to_u32()
+    if c >= 55296u32 && c < 56320u32 { r.high = c; return }
+    if c >= 56320u32 && c < 57344u32 { c = 65536u32 + ((r.high - 55296u32) << 10u32) + (c - 56320u32) }
+    if c < 32u32 || c == 127u32 || !(r.l.recording is .None) { return }
+    r.blinks = 0u32
+    r.v.caret_on = true
+    r.insert(std.text.from_scalar(c), true)
+}
+
+// ---- What Windows says ----
+
+/// Let the user choose a part of the screen, unless another capture is open.
+fn Runtime.start_capture(mut r: Runtime, kind: CaptureKind) needs { Win, Mem, Ocr, Display, Desk, Uia } {
+    if r.overlay is .Some(_) { return }
+    r.overlay = open_overlay(kind, r.closed)
+    r.closed = false
+    if r.overlay is .None { r.l.say("Could not capture the screen: Windows does not let it be copied") }
+}
+
+/// A message for the capture. Returns whether there was one.
+fn Runtime.on_overlay(mut r: Runtime, k: Lanes, m: [u64; 6]) -> bool needs { Win, Mem, Ocr, Desk, Uia } {
+    let mine = if r.overlay is .Some(o) { o.window == m[0] } else { false }
+    if !mine { return false }
+    if m[1].to_u32() == 0x0Fu32 { return false }
+    if m[1].to_u32() == 0x100u32 { let _ = Win.translate(m); return true }
+    let one: Option<Overlay> = .None
+    std.mem.swap(mut one, mut r.overlay)
+    if move one is .Some(o) {
+        let step = o.on_message(m[1].to_u32(), m[2], m[3].to_i64())
+        if step == .Continue { r.overlay = .Some(move o) } else {
+            let dib = o.close(step)
+            if dib.len() > 0u64 { let _ = k.images.try_send(.Captured(move dib, o.kind == .Text)) }
+            // A copy of every screen was just freed.
+            give_back_memory()
+        }
+    }
+    // Windows still answers some of them, such as the ones of the frame.
+    let _ = Win.dispatch(m)
+    true
+}
+
+fn Runtime.on_message(mut r: Runtime, k: Lanes, m: [u64; 6]) needs { std.sys.Fs, std.sys.Clock, Sql, Win, Mem, Ocr, Display, Desk, Uia } {
+    let what = m[1].to_u32()
+    let w = m[2]
+    let l = m[3].to_i64()
+    if r.on_overlay(k, m) { return }
+    if m[0] == r.window && m[0] != 0u64 {
+        if what == 0x100u32 || what == 0x104u32 { if r.on_key(w.to_u32(), l) { return }; let _ = Win.translate(m); if what == 0x100u32 { return } }
+        if what == 0x102u32 { r.on_char(w); return }
+        // Only the ones with `AltGr` type something, and those arrive as `0x102`.
+        if what == 0x106u32 { return }
+        if what >= 0x200u32 && what <= 0x202u32 { r.on_mouse(what, l); return }
+        if what == 0x203u32 { r.on_mouse(0x201u32, l); return }
+        if what == 0x20Au32 { r.on_wheel(w); return }
+        if what == 0x2A3u32 { r.v.mouse_x = -1.0; r.v.mouse_y = -1.0; r.dirty = true; return }
+        if what == RELAYED + 0x0Fu32 { r.dirty = true; return }
+        if what == RELAYED + 0x10u32 { r.l.hide(); return }
+        if what == TOUCH_MESSAGE {
+            r.dirty = true
+            let a = act_from(w)
+            if a == .Query { r.l.in_draft = false } else if a == .Draft { r.l.in_draft = true }
+            else if l == 1i64 { if a is .Row(i) { r.l.choose(i) } }
+            else { r.act(a) }
+            return
+        }
+        if what == WRITE_MESSAGE {
+            let text = written(l.to_u64())
+            r.dirty = true
+            r.l.in_draft = w == 3u64 && r.l.drafting()
+            if r.l.in_draft { r.l.draft = Field.of(text, true) } else { r.l.input = Field.of(text, false) }
+            let draft = r.l.in_draft
+            r.changed(draft)
+            return
+        }
+        if what == RELAYED + 0x06u32 { r.focused = (w & 65535u64) != 0u64; r.blinks = 0u32; r.v.caret_on = r.focused; r.dirty = true; return }
+        if what == RELAYED + 0x2E0u32 { if r.shown { r.fit(); r.dirty = true }; return }
+    }
+    if m[0] == r.control {
+        if what == NEWS_MESSAGE { return }
+        if what == 0x312u32 { r.on_hotkey(k, w.to_i32()); return }
+        if what == 0x31Du32 || what == RELAYED + 0x31Du32 { r.on_copied(k); return }
+        if what == RELAYED + 1u32 || what == TRAY_MESSAGE { r.on_tray(l); return }
+        if what == RELAYED + 0x16u32 { if w != 0u64 { r.quit = true }; return }
+        // Explorer started again and lost the icon.
+        if r.taskbar_message != 0u32 && what == RELAYED + 0x3FFu32 && w == r.taskbar_message.to_u64() { let _ = tray(r.control, r.tray_icon, true); return }
+    }
+    let _ = Win.dispatch(m)
+}
+
+fn Runtime.on_tray(mut r: Runtime, l: i64) needs { std.sys.Clock, Win, Mem, Uia } {
+    let what = (l & 65535i64).to_u32()
+    if what == 0x202u32 || what == 0x203u32 { r.activate() }
+    if what == 0x205u32 || what == 0x7Bu32 { match tray_menu(r.control) { .Open => r.activate(), .Quit => r.quit = true, .None => {} } }
+}
+
+fn Runtime.activate(mut r: Runtime) needs { std.sys.Clock, Win, Mem, Uia } {
+    let previous = r.previous()
+    r.l.time = moment()
+    r.l.show_root(previous)
+    r.open_window()
+}
+
+/// Something was copied somewhere.
+fn Runtime.on_copied(mut r: Runtime, k: Lanes) needs { std.sys.Fs, std.sys.Clock, Sql, Win, Mem, Uia } {
+    let source = source_application()
+    let copied = read_copied()
+    try {
+        if source.len() > 0u64 && is_ignored(mut r.db, source)? { return }
+        if copied is .None { return }
+        if copied is .Text(text) {
+            ingest_text(mut r.db, r.images, text, source, epoch_millis())?
+            r.reload_clips()?
+            r.dirty = true
+        } else { let _ = k.images.try_send(.Keep(move copied, move source)) }
+    } catch { e => r.db_failed(e) }
+}
+
+// ---- What the threads say ----
+
+fn Runtime.hear(mut r: Runtime, k: Lanes) needs { std.sys.Fs, std.sys.Clock, Sql, Win, Mem, Uia } {
+    loop {
+        let one = k.news.try_recv()
+        if move one is .Ok(news) { r.dirty = true; try { r.on_news(k, move news)? } catch { e => r.db_failed(e) } } else { return }
+    }
+}
+
+fn Runtime.on_news(mut r: Runtime, k: Lanes, move n: News) needs { std.sys.Fs, std.sys.Clock, Sql, Win, Mem, Uia } fails { DbError } {
+    match move n {
+        .Status(text) => r.l.status = move text
+        .Preview(id, p) => if r.shown { r.l.set_preview(id, move p) }
+        .Bitmap(png, dib, paste) => if write_image(r.control, png.view_of(), dib.view_of()) { if paste { r.paste() } else { r.l.say("Copied") } } else { r.l.say("Windows did not let the clipboard change") }
+        .Image(png, w, h, source) => {
+            try { ingest_image(mut r.db, r.images, png, w, h, source, epoch_millis())? } catch { _ => r.l.say("The image could not be kept") }
+            r.reload_clips()?
+            r.read_images(k)?
+        }
+        .Capture(png, dib, w, h) => {
+            // The clipboard is shared with everything else, so measuring leaves it alone.
+            if r.measuring { try { std.sys.Fs.write("${r.images}\\capture.png", png)? } catch { _ => {} } }
+            else if !write_image(r.control, png.view_of(), dib.view_of()) { r.l.say("Windows did not let the clipboard change"); return }
+            try { ingest_image(mut r.db, r.images, png, w, h, "", epoch_millis())? } catch { _ => r.l.say("The image could not be kept") }
+            r.reload_clips()?
+            r.read_images(k)?
+            r.l.status = "Copied · $w × $h"
+        }
+        .Text(found) => {
+            if r.measuring { r.l.say(found); return }
+            let text = found.trim()
+            if text.len() == 0u64 {
+                // The launcher is hidden, and without a sound the user would paste something older.
+                let _ = Win.beep(0u32)
+                r.l.say("There is no text in that part of the screen")
+            } else if write_text(r.control, text) {
+                ingest_text(mut r.db, r.images, text, "", epoch_millis())?
+                r.reload_clips()?
+                r.l.say("Copied the text of the screen")
+            }
+        }
+        .Apps(found) => {
+            if found.len() > 0u64 { save_discovery(mut r.db, found, epoch_millis())? } else { r.l.indexing = false; r.l.say("Application index refresh failed; using cache") }
+            r.l.set_apps(load_apps(mut r.db)?)
+            r.sync_app_hotkeys()
+        }
+        .Icon(id, picture) => r.l.icons.add(id, move picture)
+        .IconsDone(ids) => for id in ids { let _ = r.l.icons.pending.remove(id) }
+        .Files(query, files, error) => r.l.set_files(query, move files, error)
+        .ImageTexts(found) => { for one in found { let (id, text) = one; set_image_text(mut r.db, id, text)? }; r.reload_clips()? }
+        .Update(version, error) => r.l.set_update(version, error)
+    }
+}
+
+/// Send the images nobody has read yet to be read.
+fn Runtime.read_images(mut r: Runtime, k: Lanes) needs { std.sys.Fs, Sql } fails { DbError } {
+    if r.measuring { return }
+    for one in unread_images(mut r.db)? { let (id, hash) = one; let _ = k.texts.try_send(.Read(id, "${r.images}\\$hash.png")) }
+}
+
+// ---- The threads ----
+
+fn serve_images(k: Lanes) needs { std.sys.Fs, Win, Uia } {
+    loop {
+        let job = try { k.images.recv()? } catch { _ => return }
+        match move job {
+            .Preview(id, file) => k.tell(.Preview(id, preview_image(file)))
+            .Copy(file, paste) => copy_image(k, file, paste)
+            .Keep(copied, source) => keep_image(k, move copied, source)
+            // A capture whose text is wanted is not kept.
+            .Captured(dib, reading) => captured_image(k, move dib, reading)
+        }
+    }
+}
+
+fn preview_image(file: str) -> Preview needs { std.sys.Fs } {
+    try {
+        let bytes = std.sys.Fs.read(file)?
+        let whole = image.decode(bytes.view_of(), image_caps())?
+        .Image(reduced(whole, 880u32, 640u32))
+    } catch { _ => .Failed("The image cannot be read") }
+}
+
+fn copy_image(k: Lanes, file: str, paste: bool) needs { std.sys.Fs, Win, Uia } {
+    try {
+        let png = std.sys.Fs.read(file)?
+        let dib = dib_of(image.decode(png.view_of(), image_caps())?)
+        k.tell(.Bitmap(move png, move dib, paste))
+    } catch { _ => k.tell(.Status("The image cannot be read")) }
+}
+
+fn captured_image(k: Lanes, move dib: Vec<u8>, reading: bool) needs { Win, Uia } {
+    try {
+        let img = dib_pixels(dib.view_of())?
+        let png = image.png_encode(img)?
+        if reading { let _ = k.texts.try_send(.Screen(move png)) } else { k.tell(.Capture(move png, move dib, img.w, img.h)) }
+    } catch { _ => k.tell(.Status("Could not capture the screen: the picture cannot be made")) }
+}
+
+fn keep_image(k: Lanes, move copied: Copied, source: str) needs { Win, Uia } {
+    try {
+        match move copied {
+            .Png(png) => { let (w, h) = png_size(png.view_of())?; k.tell(.Image(move png, w, h, source.clone())) }
+            .Dib(dib) => {
+                let img = dib_pixels(dib.view_of())?
+                let png = image.png_encode(img)?
+                k.tell(.Image(move png, img.w, img.h, source.clone()))
+            }
+            .Text(_) | .None => {}
+        }
+    } catch { _ => k.tell(.Status("The copied image cannot be read")) }
+}
+
+// ---- Starting ----
+
+fn load(folder: str, checking: bool) -> (Database, Launcher) needs { std.sys.Fs, std.sys.Clock, Sql, Win, Uia } fails { DbError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    let db = open_store("$folder\\vein.db")?
+    let settings = load_settings(mut db)?
+    settings.check_updates = settings.check_updates && checking
+    let apps = load_apps(mut db)?
+    let l = Launcher {
+        all_clips: recent_clips(mut db)?, commands: command_states(mut db)?, snippets: load_snippets(mut db)?
+        indexing: apps.len() == 0u64, apps: move apps, settings: move settings, time: moment()
+    }
+    l.start()
+    (db, l)
+}
+
+pub fn run(hidden: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, Sql, Win, Mem, Com, Ole, Ocr, Web, Display, Desk, Uia } {
+    let measured = environment("VEIN_MEASURING")
+    let measuring = measured.len() > 0u64
+    let mode = environment("VEIN_HOTKEY_MODE")
+    let _ = Win.dpi_aware(-4i64)
+    let activated = claim_instance(if measuring { ".$measured" } else { "" })
+    if activated == 0u64 { return 0u8 }
+    let folder = "${environment("LOCALAPPDATA")}\\Vein"
+    try {
+        let (db, l) = load(folder, mode.len() == 0u64 && !measuring)?
+        register_window()
+        let control = control_window()
+        let r = Runtime {
+            l: move l, v: Look { c: Canvas.new(1i32, 1i32, 1.0), home: environment("USERPROFILE") }, db, images: "$folder\\clipboard-images"
+            control, keys: Hotkeys { window: control }, measuring, blink_ms: std.num.max(Win.blink_time(), 200u32)
+        }
+        // Windows is asked for the applications again once a day.
+        let force = environment("VEIN_FORCE_APP_INDEX_REFRESH") == "1"
+        let discover = force || r.l.indexing || (!measuring && epoch_millis() - apps_refreshed_at(mut r.db)? > DAY)
+        let k = Lanes { images: std.sync.Channel.new(0u64), apps: std.sync.Channel.new(0u64), files: std.sync.Channel.new(0u64), texts: std.sync.Channel.new(0u64), news: std.sync.Channel.new(0u64), window: control }
+        if !measuring {
+            r.register_hotkeys(mode)
+            r.tray_icon = Win.image(Win.module(0u64), 1u64, 1u32, 0i32, 0i32, 0x8040u32)
+            r.taskbar_message = Win.message_id(wide("TaskbarCreated").view_of())
+            if !tray(control, r.tray_icon, true) { r.l.status = "System tray unavailable" }
+            let _ = Win.listen_clipboard(control)
+        }
+        if discover { let _ = k.apps.try_send(.Discover) }
+        try { r.read_images(k)? } catch { e => r.db_failed(e) }
+        if !hidden { r.l.show_root(r.previous()); r.open_window() }
+        let icons = "$folder\\icons"
+        scope {
+            let t0 = fork { serve_images(k) }
+            let t1 = fork { serve_apps(k, icons) }
+            let t2 = fork { serve_files(k) }
+            let t3 = fork { serve_texts(k) }
+            r.live(k, activated)
+            std.sync.Channel.close(k.images)
+            std.sync.Channel.close(k.apps)
+            std.sync.Channel.close(k.files)
+            std.sync.Channel.close(k.texts)
+            std.tasks.Task.join_ok(move t0)
+            std.tasks.Task.join_ok(move t1)
+            std.tasks.Task.join_ok(move t2)
+            std.tasks.Task.join_ok(move t3)
+        }
+        let Lanes { images, apps, files, texts, news, .. } = move k
+        std.sync.Channel.release(move images)
+        std.sync.Channel.release(move apps)
+        std.sync.Channel.release(move files)
+        std.sync.Channel.release(move texts)
+        std.sync.Channel.release(move news)
+        if !measuring { let _ = tray(control, 0u64, false) }
+        db.close()
+        0u8
+    } catch { _ => { std.sys.Stdio.eprintln("[startup] the data of Vein cannot be opened"); 1u8 } }
+}
+
+fn Runtime.live(mut r: Runtime, k: Lanes, activated: u64) needs { std.sys.Fs, std.sys.Clock, Sql, Win, Mem, Ocr, Display, Desk, Uia } {
+    let m: [u64; 6] = [0u64; 6]
+    let handles: [u64; 1] = [activated]
+    while !r.quit {
+        while Win.next_message(mut m, 0u64, 0u32, 0u32, 1u32) != 0i32 { r.on_message(k, m) }
+        r.hear(k)
+        r.attend(k)
+        if r.dirty && r.shown { r.paint() }
+        // The caret stops after a while, as in the rest of Windows, so nothing runs.
+        let blinking = r.shown && r.focused && r.blinks < 20u32
+        let why = Win.wait_input(1u32, handles, if blinking { r.blink_ms } else { 4294967295u32 }, 0x4FFu32, 4u32)
+        if why == 0u32 { r.activate() }
+        if why == 258u32 { r.blinks += 1u32; r.v.caret_on = !r.v.caret_on; if r.blinks == 20u32 { r.v.caret_on = true }; r.dirty = true }
+    }
+}

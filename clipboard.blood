@@ -1,0 +1,174 @@
+/// Reads what other programs copy, writes, and pastes into them.
+namespace vein
+
+const CF_DIB: u32 = 8u32
+const CF_TEXT: u32 = 13u32
+const MAX_BITMAP: u64 = 268435456u64
+/// Marks what this program writes, so it does not keep it again.
+const OWN_WRITE: str = "VeinOwnWrite"
+
+pub enum Copied { None, Text(str), Png(Vec<u8>), Dib(Vec<u8>) }
+
+/// Another application may hold the clipboard for a moment, so try a few times.
+fn open_clipboard(owner: u64) -> bool needs { Win } {
+    for i in 0u64..15u64 {
+        if Win.open_clipboard(owner) != 0i32 { return true }
+        if i < 14u64 { Win.pause(10u32) }
+    }
+    false
+}
+
+fn format(name: str) -> u32 needs { Win } { Win.format(wide(name).view_of()) }
+fn has(f: u32) -> bool needs { Win } { Win.has_format(f) != 0i32 }
+
+fn block(f: u32, limit: u64) -> Vec<u8> needs { Win, Mem } {
+    let m = Win.clipboard_data(f)
+    if m == 0u64 { return [] }
+    let at = Win.global_lock(m)
+    if at == 0u64 { return [] }
+    let n = std.num.min(Win.global_size(m), limit)
+    let bytes: Vec<u8> = Vec.filled(n, 0u8)
+    let _ = Mem.read(mut bytes.view_of_mut(), at, n)
+    let _ = Win.global_unlock(m)
+    bytes
+}
+
+fn clipboard_units() -> str needs { Win, Mem } {
+    let bytes = block(CF_TEXT, 18446744073709551615u64)
+    let units: Vec<u16> = Vec.with_capacity(bytes.len() / 2u64)
+    for i in 0u64..bytes.len() / 2u64 { units.push(bytes[i * 2u64].to_u16() | (bytes[i * 2u64 + 1u64].to_u16() << 8u16)) }
+    narrow(units.view_of())
+}
+
+/// The text to paste, if there is any.
+pub fn clipboard_text() -> str needs { Win, Mem } {
+    if !open_clipboard(0u64) { return "" }
+    let text = if has(CF_TEXT) { clipboard_units() } else { "" }
+    let _ = Win.close_clipboard()
+    text
+}
+
+/// What was just copied, unless its owner asked not to keep it, as password managers do.
+pub fn read_copied() -> Copied needs { Win, Mem } {
+    if !open_clipboard(0u64) { return .None }
+    let found = read_open()
+    let _ = Win.close_clipboard()
+    found
+}
+
+fn read_open() -> Copied needs { Win, Mem } {
+    if has(format(OWN_WRITE)) || has(format("ExcludeClipboardContentFromMonitorProcessing")) || has(format("Clipboard Viewer Ignore")) { return .None }
+    let history = format("CanIncludeInClipboardHistory")
+    if has(history) {
+        let allowed = block(history, 4u64)
+        let any = false
+        for b in allowed { if b != 0u8 { any = true } }
+        if !any { return .None }
+    }
+    let png = format("PNG")
+    if has(CF_TEXT) { .Text(clipboard_units()) } else if has(png) { .Png(block(png, MAX_BITMAP)) } else if has(CF_DIB) { .Dib(block(CF_DIB, MAX_BITMAP)) } else { .None }
+}
+
+fn put_block(f: u32, bytes: [u8]) -> bool needs { Win, Mem } {
+    let m = Win.global(2u32, bytes.len())
+    if m == 0u64 { return false }
+    let _ = Mem.write(Win.global_lock(m), bytes, bytes.len())
+    let _ = Win.global_unlock(m)
+    if Win.set_clipboard(f, m) == 0u64 { let _ = Win.global_free(m); return false }
+    true
+}
+
+fn start_writing(owner: u64) -> bool needs { Win, Mem } {
+    if !open_clipboard(owner) { return false }
+    let mark: [u8; 1] = [1u8]
+    if Win.empty_clipboard() != 0i32 && put_block(format(OWN_WRITE), mark) { return true }
+    let _ = Win.close_clipboard()
+    false
+}
+
+pub fn write_text(owner: u64, text: str) -> bool needs { Win, Mem } {
+    if !start_writing(owner) { return false }
+    let units = wide(text)
+    let bytes: Vec<u8> = Vec.with_capacity(units.len() * 2u64)
+    for u in units { bytes.push((u & 255u16).to_u8()); bytes.push((u >> 8u16).to_u8()) }
+    let done = put_block(CF_TEXT, bytes.view_of())
+    let _ = Win.close_clipboard()
+    done
+}
+
+pub fn write_image(owner: u64, png: [u8], dib: [u8]) -> bool needs { Win, Mem } {
+    if !start_writing(owner) { return false }
+    let done = put_block(format("PNG"), png) && put_block(CF_DIB, dib)
+    let _ = Win.close_clipboard()
+    done
+}
+
+/// The name of the program that copied: its description, else the name of its file.
+pub fn source_application() -> str needs { Win, Mem } {
+    let window = Win.clipboard_owner()
+    if window == 0u64 { window = Win.foreground() }
+    if window == 0u64 { return "" }
+    let id: [u32; 1] = [0u32]
+    let _ = Win.thread_of(window, mut id)
+    let process = Win.open_process(0x1000u32, 0i32, id[0])
+    if process == 0u64 { return "" }
+    let units: Vec<u16> = Vec.filled(1024u64, 0u16)
+    let n: [u32; 1] = [1024u32]
+    let read = Win.process_image(process, 0u32, mut units.view_of_mut(), mut n)
+    let _ = Win.close_handle(process)
+    if read == 0i32 { return "" }
+    let path = narrow(units.view_of())
+    let described = description_of(path)
+    if described.len() > 0u64 { return described }
+    let name = file_name(path)
+    if name.ends_with(".exe") { cut(name, 0u64, name.len() - 4u64) } else { name.clone() }
+}
+
+fn hex4(n: u32) -> str {
+    let digits: str = "0123456789abcdef"
+    let out = ""
+    for shift in [12u32, 8u32, 4u32, 0u32] { let d = ((n >> shift) & 15u32).to_u64(); out = "$out${digits[d..d + 1u64]}" }
+    out
+}
+
+fn description_of(path: str) -> str needs { Win, Mem } {
+    let name = wide(path)
+    let n = Win.version_size(name.view_of(), 0u64)
+    if n == 0u32 { return "" }
+    let data: Vec<u8> = Vec.filled(n.to_u64(), 0u8)
+    if Win.version_read(name.view_of(), 0u32, n, mut data.view_of_mut()) == 0i32 { return "" }
+    let at: [u64; 1] = [0u64]
+    let len: [u32; 1] = [0u32]
+    if Win.version_value(data.view_of(), wide("\\VarFileInfo\\Translation").view_of(), mut at, mut len) == 0i32 || len[0] < 4u32 { return "" }
+    let language: [u16; 2] = [0u16, 0u16]
+    let _ = Mem.read16(mut language, at[0], 4u64)
+    let key = "\\StringFileInfo\\${hex4(language[0].to_u32())}${hex4(language[1].to_u32())}\\FileDescription"
+    if Win.version_value(data.view_of(), wide(key).view_of(), mut at, mut len) == 0i32 || len[0] == 0u32 { return "" }
+    let units: Vec<u16> = Vec.filled(len[0].to_u64(), 0u16)
+    let _ = Mem.read16(mut units.view_of_mut(), at[0], len[0].to_u64() * 2u64)
+    // What Windows gave points into `data`, so it has to be alive until here.
+    if data.len() == 0u64 { return "" }
+    narrow(units.view_of()).trim()
+}
+
+fn wait_for(ready: () -> bool) -> bool needs { Win } {
+    for _ in 0u64..50u64 { if ready() { return true }; Win.pause(10u32) }
+    false
+}
+
+/// Give the previous application its focus back and send it `Ctrl+V`. The launcher is already
+/// hidden, or the keys would land in it. Returns the error, or nothing.
+pub fn paste_into(target: u64) -> str needs { Win } {
+    // Restoring a maximised window would shrink it, so only undo a minimise.
+    if Win.is_minimised(target) != 0i32 { let _ = Win.show(target, 9i32) }
+    let _ = Win.set_foreground(target)
+    let there = false
+    for _ in 0u64..50u64 { if Win.foreground() == target { there = true; break }; Win.pause(10u32) }
+    if !there { return "The previous application did not come to the front" }
+    Win.pause(20u32)
+    let keys: [u64; 20] = [0u64; 20]
+    let codes: [u64; 4] = [0x11u64, 0x56u64, 0x56u64 | (2u64 << 32u32), 0x11u64 | (2u64 << 32u32)]
+    for i in 0u64..4u64 { keys[i * 5u64] = 1u64; keys[i * 5u64 + 1u64] = codes[i] }
+    if Win.press_keys(4u32, keys, 40i32) != 4u32 { return "Windows did not accept the paste keys" }
+    ""
+}

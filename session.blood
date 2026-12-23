@@ -1,0 +1,519 @@
+/// What the user is selecting and drawing on a copy of the screen. Knows nothing about windows.
+namespace vein
+
+/// A pixel of the desktop. Screens left of or above the main one have negative coordinates.
+@derive(Copy, Eq) pub struct Spot { x: i32, y: i32 }
+
+/// Pixels from `left` and `top` up to, but without, `right` and `bottom`.
+@derive(Copy, Eq) pub struct Zone { left: i32, top: i32, right: i32, bottom: i32 }
+
+pub const NOWHERE: Zone = Zone { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 }
+
+pub fn sized(left: i32, top: i32, w: i32, h: i32) -> Zone { Zone { left, top, right: left + w, bottom: top + h } }
+fn spanning(a: Spot, b: Spot) -> Zone { Zone { left: std.num.min(a.x, b.x), top: std.num.min(a.y, b.y), right: std.num.max(a.x, b.x), bottom: std.num.max(a.y, b.y) } }
+pub fn Zone.width(z: Zone) -> i32 { z.right - z.left }
+pub fn Zone.height(z: Zone) -> i32 { z.bottom - z.top }
+pub fn Zone.is_empty(z: Zone) -> bool { z.right <= z.left || z.bottom <= z.top }
+pub fn Zone.holds(z: Zone, p: Spot) -> bool { p.x >= z.left && p.x < z.right && p.y >= z.top && p.y < z.bottom }
+pub fn Zone.grown(z: Zone, by: i32) -> Zone { Zone { left: z.left - by, top: z.top - by, right: z.right + by, bottom: z.bottom + by } }
+pub fn Zone.shared(a: Zone, b: Zone) -> Zone { Zone { left: std.num.max(a.left, b.left), top: std.num.max(a.top, b.top), right: std.num.min(a.right, b.right), bottom: std.num.min(a.bottom, b.bottom) } }
+fn Zone.with(a: Zone, b: Zone) -> Zone {
+    if a.is_empty() { return b }
+    if b.is_empty() { return a }
+    Zone { left: std.num.min(a.left, b.left), top: std.num.min(a.top, b.top), right: std.num.max(a.right, b.right), bottom: std.num.max(a.bottom, b.bottom) }
+}
+
+/// The parts of `z` that `other` does not cover.
+pub fn Zone.without(z: Zone, other: Zone) -> Vec<Zone> {
+    let c = z.shared(other)
+    if c.is_empty() { return [z] }
+    let out: Vec<Zone> = []
+    let parts: [Zone; 4] = [
+        Zone { left: z.left, top: z.top, right: z.right, bottom: c.top }, Zone { left: z.left, top: c.bottom, right: z.right, bottom: z.bottom }
+        Zone { left: z.left, top: c.top, right: c.left, bottom: c.bottom }, Zone { left: c.right, top: c.top, right: z.right, bottom: c.bottom }
+    ]
+    for p in parts { if !p.is_empty() { out.push(p) } }
+    out
+}
+
+/// Its four sides, `n` pixels deep.
+pub fn Zone.sides(z: Zone, n: i32) -> [Zone; 4] {
+    [
+        Zone { left: z.left, top: z.top, right: z.right, bottom: z.top + n }, Zone { left: z.left, top: z.bottom - n, right: z.right, bottom: z.bottom }
+        Zone { left: z.left, top: z.top, right: z.left + n, bottom: z.bottom }, Zone { left: z.right - n, top: z.top, right: z.right, bottom: z.bottom }
+    ]
+}
+
+/// A press that moves less than this is a click, not a selection.
+const MIN_SELECTION: i32 = 4i32
+const BUTTON: i32 = 32i32
+const BAR_PADDING: i32 = 4i32
+const SPACE: i32 = 8i32
+const TAG_HEIGHT: i32 = 24i32
+const NOTE_SIZE: i32 = 16i32
+const NOTE_PADDING: i32 = 12i32
+/// Narrower captures get a wider note, so it stays readable.
+const MIN_NOTE_WIDTH: i32 = 320i32
+
+/// One screen, and how much larger than normal it shows things.
+@derive(Copy) pub struct Screen { area: Zone, percent: i32 }
+pub fn Screen.scaled(s: Screen, n: i32) -> i32 { n * s.percent / 100i32 }
+
+/// The buttons under the selection. The first five are the tools.
+@derive(Copy, Eq) pub enum Tap { Arrow, Box, Pen, Text, Redact, Note, Undo, Cancel, Copy }
+pub const TAPS: [Tap; 9] = [.Arrow, .Box, .Pen, .Text, .Redact, .Note, .Undo, .Cancel, .Copy]
+fn Tap.hint(t: Tap) -> str {
+    match t { .Arrow => "Arrow · A", .Box => "Box · R", .Pen => "Pen · P", .Text => "Text · T", .Redact => "Hide · X", .Note => "Note below the picture · N", .Undo => "Undo · Ctrl+Z", .Cancel => "Cancel · Esc", .Copy => "Copy · Enter" }
+}
+
+/// Something drawn on the capture: from one place to another, or a trace, or a text.
+pub struct Stroke { tool: Tap, from: Spot, to: Spot, trace: Vec<Spot> = [], text: str = "" }
+pub fn Stroke.zone(s: Stroke) -> Zone { spanning(s.from, s.to) }
+
+/// Whether there is nothing to show because the pointer did not move, or nothing was written.
+fn Stroke.is_click(s: Stroke) -> bool {
+    match s.tool { .Arrow => s.from == s.to, .Pen => s.trace.len() < 2u64, .Text => s.text.trim().len() == 0u64, _ => s.zone().is_empty() }
+}
+
+/// What to do after an event.
+@derive(Copy, Eq) pub enum Step { Continue, Cancel, Finish }
+
+/// Where the buttons go, and the text next to them.
+pub struct Toolbar { area: Zone, hint: Option<Zone>, text: str, screen: Screen }
+pub fn Toolbar.button(t: Toolbar, i: u64) -> Zone {
+    let size = t.screen.scaled(BUTTON)
+    let padding = t.screen.scaled(BAR_PADDING)
+    sized(t.area.left + padding + size * i.to_i32(), t.area.top + padding, size, size)
+}
+fn Toolbar.at(t: Toolbar, p: Spot) -> Option<Tap> {
+    for i in 0u64..TAPS.len() { if t.button(i).holds(p) { return .Some(TAPS[i]) } }
+    .None
+}
+
+/// The note in lines, and the size of what it needs.
+pub struct Note { lines: Vec<str>, size: i32, padding: i32, width: i32 }
+pub fn Note.line_height(n: Note) -> i32 { n.size * 3i32 / 2i32 }
+pub fn Note.height(n: Note) -> i32 { n.line_height() * n.lines.len().to_i32() + n.padding * 2i32 }
+
+/// How wide a letter of Geist is, in hundredths of its size.
+fn letter_width(c: u32) -> i32 {
+    if c == 32u32 || c == 46u32 || c == 44u32 || c == 58u32 || c == 59u32 || c == 39u32 || c == 124u32 || c == 33u32 || c == 105u32 || c == 106u32 || c == 108u32 || c == 73u32 { return 32i32 }
+    if c == 109u32 || c == 119u32 || c == 77u32 || c == 87u32 || c == 64u32 || c == 37u32 { return 96i32 }
+    if c >= 65u32 && c <= 90u32 { 74i32 } else if c <= 12287u32 { 61i32 } else { 110i32 }
+}
+
+/// Split `text` into lines that fit in `width` pixels, with letters `size` pixels high.
+/// Widths are estimates on the wide side: only drawing a text tells the real one.
+fn note_lines(text: str, width: i32, size: i32) -> Vec<str> {
+    let available = width * 100i32 / std.num.max(size, 1i32)
+    let lines: Vec<str> = []
+    let line: u64 = 0u64
+    let used: i32 = 0i32
+    let at: u64 = 0u64
+    while at < text.len() {
+        let end = at
+        let needed: i32 = 0i32
+        while end < text.len() && text.byte(end) != 32u8 { needed += letter_width(text.scalar_at(end)); end += std.text.scalar_len(text.byte(end)) }
+        if used > 0i32 && used + needed > available { lines.push(cut(text, line, at)); line = at; used = 0i32 }
+        // A word longer than a line, such as an address, is cut.
+        while at < end {
+            let w = letter_width(text.scalar_at(at))
+            if used > 0i32 && used + w > available { lines.push(cut(text, line, at)); line = at; used = 0i32 }
+            used += w
+            at += std.text.scalar_len(text.byte(at))
+        }
+        if at < text.len() { used += 32i32; at += 1u64 }
+    }
+    lines.push(cut(text, line, text.len()))
+    lines
+}
+
+/// Everything on screen that can change, to redraw only what did.
+pub struct Scene { selection: Zone, floating: Vec<Zone>, live: Zone, finished: u64, state: u64, note: str }
+
+fn same_zones(a: Vec<Zone>, b: Vec<Zone>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+/// What has to be drawn again to go from `a` to `b`.
+pub fn damage(a: Scene, b: Scene) -> Vec<Zone> {
+    let out: Vec<Zone> = []
+    if a.selection != b.selection {
+        for p in a.selection.without(b.selection) { out.push(p) }
+        for p in b.selection.without(a.selection) { out.push(p) }
+        for p in a.selection.grown(1i32).sides(3i32) { out.push(p) }
+        for p in b.selection.grown(1i32).sides(3i32) { out.push(p) }
+    }
+    if a.finished != b.finished { out.push(b.selection) } else if a.live != b.live || !b.live.is_empty() { out.push(a.live.with(b.live)) }
+    if !same_zones(a.floating, b.floating) || a.state != b.state || a.note != b.note {
+        for p in a.floating { out.push(p) }
+        for p in b.floating { out.push(p) }
+    }
+    out
+}
+
+pub struct Session {
+    screens: Vec<Screen>
+    /// What a click selects: the areas of the windows, those in front first.
+    windows: Vec<Zone>
+    /// The window under the pointer, while nothing is selected.
+    pointed: Option<Zone> = .None
+    /// Offer the tools instead of finishing with the selection.
+    annotate: bool
+    selection: Option<Zone> = .None
+    selecting: Option<Spot> = .None
+    tool: Tap = .Arrow
+    shapes: Vec<Stroke> = []
+    /// The shape being drawn, or the text being typed.
+    live: Option<Stroke> = .None
+    hover: Option<Tap> = .None
+    note: str = ""
+    /// While writing the note, what it said before.
+    before: Option<str> = .None
+}
+
+/// The selection, or the window a click would select.
+pub fn Session.highlighted(s: Session) -> Option<Zone> { if s.selection is .Some(z) { .Some(z) } else { s.pointed } }
+fn Session.lit(s: Session) -> Zone { s.highlighted() ?? NOWHERE }
+pub fn Session.writes_note(s: Session) -> bool { s.before is .Some(_) }
+pub fn Session.is_typing(s: Session) -> bool { if s.live is .Some(x) { x.tool == .Text } else { false } }
+
+/// The screen that shows most of the selection.
+pub fn Session.screen(s: Session) -> Screen {
+    let best = Screen { area: s.lit(), percent: 100i32 }
+    let most: i64 = -1i64
+    for one in s.screens {
+        let part = one.area.shared(s.lit())
+        let shown = if part.is_empty() { 0i64 } else { part.width().to_i64() * part.height().to_i64() }
+        if shown >= most { most = shown; best = one }
+    }
+    best
+}
+
+/// Thickness of the lines, and height of the letters, drawn on the capture.
+pub fn Session.stroke(s: Session) -> i32 { s.screen().scaled(4i32) }
+pub fn Session.text_size(s: Session) -> i32 { s.screen().scaled(24i32) }
+
+/// The note as it goes under the picture.
+pub fn Session.under(s: Session) -> Option<Note> {
+    let .Some(selection) = s.selection else { return .None }
+    if s.selecting is .Some(_) { return .None }
+    if s.note.trim().len() == 0u64 && !s.writes_note() { return .None }
+    let screen = s.screen()
+    let size = screen.scaled(NOTE_SIZE)
+    let padding = screen.scaled(NOTE_PADDING)
+    let width = std.num.max(selection.width(), screen.scaled(MIN_NOTE_WIDTH))
+    let text = if s.writes_note() { s.note.clone() } else { s.note.trim() }
+    .Some(Note { lines: note_lines(text, width - padding * 2i32, size), size, padding, width })
+}
+
+/// Where the note is while annotating: below the selection, or over its end without room.
+pub fn Session.note_area(s: Session) -> Option<Zone> {
+    let .Some(selection) = s.selection else { return .None }
+    let .Some(note) = s.under() else { return .None }
+    let m = s.screen()
+    let gap = m.scaled(SPACE)
+    let tools = m.scaled(BUTTON) + m.scaled(BAR_PADDING) * 2i32
+    let below = selection.bottom + gap
+    let needed = gap * 3i32 + tools + m.scaled(TAG_HEIGHT)
+    let top = if below + note.height() + needed <= m.area.bottom { below } else { std.num.min(selection.bottom, m.area.bottom) - gap * 2i32 - tools - note.height() }
+    let left = std.num.max(std.num.min(selection.left, m.area.right - note.width), m.area.left)
+    .Some(sized(left, top, std.num.min(note.width, m.area.width()), note.height()))
+}
+
+/// Wide enough for the text in the interface font.
+fn tag_width(text: str, m: Screen) -> i32 {
+    let n: i32 = 0i32
+    for c in text.chars() { n += 1i32 }
+    m.scaled(n * 7i32 + 20i32)
+}
+
+pub fn Session.toolbar(s: Session) -> Option<Toolbar> {
+    let .Some(selection) = s.selection else { return .None }
+    if !s.annotate || s.selecting is .Some(_) { return .None }
+    let m = s.screen()
+    let gap = m.scaled(SPACE)
+    let padding = m.scaled(BAR_PADDING)
+    let width = m.scaled(BUTTON) * TAPS.len().to_i32() + padding * 2i32
+    let height = m.scaled(BUTTON) + padding * 2i32
+    let tag = m.scaled(TAG_HEIGHT)
+    let left = std.num.max(std.num.min(selection.right - width, m.area.right - gap - width), m.area.left + gap)
+    // Below the selection, else above it, else inside it.
+    let note = s.note_area()
+    // A note over the picture leaves room for the tools under it.
+    let inside = if note is .Some(n) { n.top < selection.bottom } else { false }
+    let end = if note is .Some(n) { std.num.max(selection.bottom, n.bottom) } else { selection.bottom }
+    let below = end + gap
+    let above = selection.top - gap - height
+    let needed = gap / 2i32 + tag + gap
+    let top = if !inside && below + height + needed <= m.area.bottom { below } else if !inside && above - needed >= m.area.top { above } else { std.num.min(selection.bottom, m.area.bottom) - gap - height }
+    let hint: Option<Zone> = .None
+    let text = ""
+    if s.hover is .Some(tap) {
+        text = tap.hint()
+        let w = tag_width(text, m)
+        hint = .Some(sized(left + (width - w) / 2i32, if top == below { top + height + gap / 2i32 } else { top - gap / 2i32 - tag }, w, tag))
+    }
+    .Some(Toolbar { area: sized(left, top, width, height), hint, text, screen: m })
+}
+
+/// The size of the selection, written over its corner while it is made.
+pub fn Session.size_tag(s: Session) -> Option<(Zone, str)> {
+    if s.selection is .Some(_) && s.selecting is .None { return .None }
+    let .Some(z) = s.highlighted() else { return .None }
+    let m = s.screen()
+    let text = "${z.width()} × ${z.height()}"
+    let h = m.scaled(TAG_HEIGHT)
+    let top = std.num.max(z.top - h - m.scaled(SPACE) / 2i32, m.area.top)
+    let w = tag_width(text, m)
+    .Some((sized(std.num.max(std.num.min(z.left, m.area.right - w), m.area.left), top, w, h), text))
+}
+
+pub fn Session.scene(s: Session) -> Scene {
+    let floating: Vec<Zone> = []
+    let state: u64 = 0u64
+    if s.toolbar() is .Some(bar) {
+        floating.push(bar.area)
+        if bar.hint is .Some(z) { floating.push(z) }
+        state = 1u64
+        for i in 0u64..TAPS.len() {
+            if TAPS[i] == s.tool { state += (i + 1u64) * 16u64 }
+            if s.hover is .Some(h) && h == TAPS[i] { state += (i + 1u64) * 256u64 }
+        }
+    }
+    if s.size_tag() is .Some(tag) { floating.push(tag.0) }
+    let note = ""
+    if s.note_area() is .Some(z) { floating.push(z); note = "${s.writes_note()} ${s.note}" }
+    Scene { selection: s.lit(), floating: move floating, live: if s.live is .Some(one) { s.reach(one) } else { NOWHERE }, finished: s.shapes.len(), state, note }
+}
+
+/// The part of the selection a shape can touch.
+fn Session.reach(s: Session, one: Stroke) -> Zone {
+    let selection = s.selection ?? NOWHERE
+    let margin = s.stroke() * 6i32
+    let area = match one.tool {
+        .Pen => { let all = NOWHERE; for p in one.trace { all = all.with(sized(p.x, p.y, 1i32, 1i32)) }; all.grown(margin) }
+        // As wide as the selection: the width of a text is only known once it is drawn.
+        .Text => Zone { left: one.from.x, top: one.from.y, right: selection.right, bottom: one.from.y + s.text_size() * 2i32 }
+        _ => one.zone().grown(margin)
+    }
+    area.shared(selection)
+}
+
+pub fn Session.press(mut s: Session, at: Spot) -> Step {
+    if s.toolbar() is .Some(bar) && bar.area.holds(at) {
+        return if bar.at(at) is .Some(tap) { s.click(tap) } else { .Continue }
+    }
+    s.finish_text()
+    if s.selection is .Some(selection) {
+        if selection.holds(at) {
+            s.live = .Some(Stroke { tool: s.tool, from: at, to: at, trace: [at] })
+            return .Continue
+        }
+        // Starting over would lose what is drawn.
+        if s.shapes.len() > 0u64 || s.note.len() > 0u64 { return .Continue }
+    }
+    s.selecting = .Some(at)
+    s.selection = .None
+    s.point(at)
+    .Continue
+}
+
+/// `from` is where the button went down.
+pub fn Session.drag(mut s: Session, from: Option<Spot>, to: Spot) {
+    s.hover = .None
+    if s.selecting is .Some(start) {
+        // Until the pointer moves it can still be a click on a window.
+        let area = spanning(start, to)
+        s.selection = if area.width() >= MIN_SELECTION || area.height() >= MIN_SELECTION { .Some(area) } else { .None }
+        return
+    }
+    if from is .None {
+        if s.selection is .None { s.point(to) }
+        if s.toolbar() is .Some(bar) { s.hover = bar.at(to) }
+        return
+    }
+    let changed: Option<Stroke> = .None
+    if s.live is .Some(one) {
+        if one.tool == .Text { return }
+        let trace = one.trace.clone()
+        if one.tool == .Pen && trace[trace.len() - 1u64] != to { trace.push(to) }
+        changed = .Some(Stroke { tool: one.tool, from: one.from, to, trace: move trace })
+    }
+    s.live = move changed
+}
+
+/// Offer the window at a position.
+fn Session.point(mut s: Session, at: Spot) {
+    s.pointed = .None
+    for w in s.windows { if w.holds(at) { s.pointed = .Some(w); return } }
+}
+
+pub fn Session.release(mut s: Session) -> Step {
+    if s.selecting is .Some(_) {
+        s.selecting = .None
+        let z = s.lit()
+        s.selection = if z.width() >= MIN_SELECTION && z.height() >= MIN_SELECTION { .Some(z) } else { .None }
+        s.pointed = .None
+        return if s.selection is .Some(_) && !s.annotate { .Finish } else { .Continue }
+    }
+    if !s.is_typing() { s.keep_live() }
+    .Continue
+}
+
+/// The shape being drawn joins the others, if there is something to show.
+fn Session.keep_live(mut s: Session) {
+    let one: Option<Stroke> = .None
+    std.mem.swap(mut one, mut s.live)
+    if move one is .Some(done) { if !done.is_click() { s.shapes.push(move done) } }
+}
+
+/// The text the keyboard goes to.
+fn Session.written(s: Session) -> Option<str> {
+    if s.writes_note() { return .Some(s.note.clone()) }
+    if s.live is .Some(one) && one.tool == .Text { return .Some(one.text.clone()) }
+    .None
+}
+
+fn Session.write(mut s: Session, text: str) {
+    if s.writes_note() { s.note = text.clone(); return }
+    let at = Spot { x: 0i32, y: 0i32 }
+    if s.live is .Some(one) { at = one.from }
+    s.live = .Some(Stroke { tool: .Text, from: at, to: at, text: text.clone() })
+}
+
+/// A character from the keyboard, control characters included.
+pub fn Session.type_character(mut s: Session, c: u32) -> Step {
+    if s.written() is .Some(text) {
+        if c == 13u32 { s.finish_text() }
+        else if c == 27u32 { if s.before is .Some(old) { s.note = old.clone(); s.before = .None } else { s.live = .None } }
+        else if c == 8u32 { let n = text.len(); while n > 0u64 { n -= 1u64; if (text.byte(n) & 192u8) != 128u8 { break } }; s.write(cut(text, 0u64, n)) }
+        else if c == 3u32 { return s.confirm() }
+        else if c >= 32u32 && (c < 127u32 || c > 159u32) && !(c >= 55296u32 && c < 57344u32) {
+            let b = std.text.Builder.new()
+            b.push_str(text)
+            let _ = b.push_scalar(c)
+            s.write(b.finish())
+        }
+        return .Continue
+    }
+    match if c >= 65u32 && c <= 90u32 { c + 32u32 } else { c } {
+        27u32 => .Cancel
+        13u32 | 3u32 => s.confirm()
+        26u32 => s.click(.Undo)
+        97u32 => s.click(.Arrow)
+        114u32 => s.click(.Box)
+        112u32 => s.click(.Pen)
+        116u32 => s.click(.Text)
+        120u32 => s.click(.Redact)
+        110u32 => s.click(.Note)
+        _ => .Continue
+    }
+}
+
+/// Add a pasted or dictated text to the one being written.
+pub fn Session.paste(mut s: Session, pasted: str) {
+    let .Some(text) = s.written() else { return }
+    let b = std.text.Builder.new()
+    b.push_str(text)
+    let gap = false
+    let started = false
+    for c in pasted.chars() {
+        let n: u32 = c
+        if n == 32u32 || (n >= 9u32 && n <= 13u32) || n == 160u32 { gap = started; continue }
+        if gap { b.push_str(" ") }
+        b.push_char(c)
+        gap = false
+        started = true
+    }
+    s.write(b.finish())
+}
+
+fn Session.click(mut s: Session, tap: Tap) -> Step {
+    s.finish_text()
+    match tap {
+        .Note => if s.selection is .Some(_) && s.annotate { s.before = .Some(s.note.clone()) }
+        .Undo => if s.shapes.len() > 0u64 { let _ = try s.shapes.pop() }
+        .Cancel => return .Cancel
+        .Copy => return s.confirm()
+        tool => s.tool = tool
+    }
+    .Continue
+}
+
+fn Session.confirm(mut s: Session) -> Step {
+    s.finish_text()
+    if s.selection is .Some(_) && s.selecting is .None { .Finish } else { .Continue }
+}
+
+fn Session.finish_text(mut s: Session) {
+    s.before = .None
+    if s.is_typing() { s.keep_live() }
+}
+
+/// The cursor of Windows for a position: the cross, the arrow or the one for texts.
+pub fn Session.cursor(s: Session, at: Spot) -> u64 {
+    if s.toolbar() is .Some(bar) && bar.area.holds(at) { return 32512u64 }
+    if s.tool == .Text && s.selection is .Some(z) && z.holds(at) { 32513u64 } else { 32515u64 }
+}
+
+fn spot(x: i32, y: i32) -> Spot { Spot { x, y } }
+
+fn sample_session(annotate: bool) -> Session {
+    Session { screens: [Screen { area: sized(0i32, 0i32, 1000i32, 800i32), percent: 100i32 }, Screen { area: sized(1000i32, 0i32, 1500i32, 1200i32), percent: 150i32 }], windows: [sized(100i32, 100i32, 300i32, 200i32), sized(0i32, 0i32, 1000i32, 800i32)], annotate }
+}
+
+test "session: a drag selects, a click takes the window, and small moves are clicks" {
+    let s = sample_session(false)
+    s.drag(.None, spot(150i32, 150i32))
+    assert s.highlighted() is .Some(z) && z == sized(100i32, 100i32, 300i32, 200i32)
+    let _ = s.press(spot(150i32, 150i32))
+    s.drag(.Some(spot(150i32, 150i32)), spot(152i32, 151i32))
+    assert s.release() == .Finish && s.selection is .Some(z) && z == sized(100i32, 100i32, 300i32, 200i32)
+    let t = sample_session(false)
+    let _ = t.press(spot(500i32, 500i32))
+    t.drag(.Some(spot(500i32, 500i32)), spot(450i32, 400i32))
+    assert t.size_tag() is .Some(tag) && tag.1 == "50 × 100"
+    assert t.release() == .Finish && t.selection is .Some(z) && z == sized(450i32, 400i32, 50i32, 100i32)
+}
+
+test "session: shapes, texts, undo and the note" {
+    let s = sample_session(true)
+    let _ = s.press(spot(200i32, 200i32))
+    s.drag(.Some(spot(200i32, 200i32)), spot(600i32, 500i32))
+    assert s.release() == .Continue && s.toolbar() is .Some(_)
+    let _ = s.press(spot(250i32, 250i32))
+    s.drag(.Some(spot(250i32, 250i32)), spot(300i32, 300i32))
+    assert s.release() == .Continue && s.shapes.len() == 1u64
+    // A press that does not move draws nothing.
+    let _ = s.press(spot(260i32, 260i32))
+    assert s.release() == .Continue && s.shapes.len() == 1u64
+    assert s.type_character(116u32) == .Continue && s.tool == .Text
+    let _ = s.press(spot(260i32, 260i32))
+    let _ = s.release()
+    let _ = s.type_character(241u32)
+    let _ = s.type_character(97u32)
+    let _ = s.type_character(8u32)
+    s.paste(" a\n b ")
+    assert s.live is .Some(one) && one.text == "ña b"
+    assert s.type_character(13u32) == .Continue && s.shapes.len() == 2u64
+    assert s.type_character(26u32) == .Continue && s.shapes.len() == 1u64
+    // Outside the selection it does not start over, or the drawing would be lost.
+    let _ = s.press(spot(900i32, 700i32))
+    assert s.selecting is .None
+    let _ = s.type_character(110u32)
+    for c in "nota".chars() { let _ = s.type_character(c) }
+    assert s.under() is .Some(n) && n.lines[0u64] == "nota" && n.width == 400i32
+    let _ = s.type_character(27u32)
+    assert s.under() is .None
+    assert s.type_character(13u32) == .Finish
+}
+
+test "session: notes are split at the spaces, and long words anywhere" {
+    let lines = note_lines("uno dos tres cuatro cinco", 100i32, 16i32)
+    assert lines.len() == 4u64 && lines[0u64] == "uno dos "
+    assert note_lines("https://example.com/una/ruta/muy/larga", 100i32, 16i32).len() > 2u64
+    assert note_lines("", 100i32, 16i32).len() == 1u64
+}

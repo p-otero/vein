@@ -1,0 +1,340 @@
+/// A second copy of the HDR screens, with Direct3D, in a process of its own.
+///
+/// The ordinary copy of the screen is exact for ordinary windows. HDR content comes out too bright,
+/// because it takes 80 nits for white whatever the screen calls white, and everything above is
+/// lost. This other copy, in light instead of colours, tells how bright each pixel was.
+///
+/// Direct3D and the graphics driver would stay in the memory of the launcher, some 30 MB. The
+/// process that loads them copies the screens, says so, waits to know which part was selected,
+/// answers with it and ends. It also ends when nobody asks.
+namespace vein
+
+pub shareable extern service Display {
+    fn sizes(what: u32, @ptr mut paths: [u32], @ptr mut modes: [u32]) -> i32 = "GetDisplayConfigBufferSizes";
+    fn query(what: u32, @ptr mut n: [u32], @ptr mut paths: [u32], @ptr mut m: [u32], @ptr mut modes: [u32], shape: u64) -> i32 = "QueryDisplayConfig";
+    fn about(@ptr mut what: [u32]) -> i32 = "DisplayConfigGetDeviceInfo";
+    fn library(@ptr name: [u16], zero: u64, flags: u32) -> u64 = "LoadLibraryExW";
+    fn function(library: u64, @ptr name: [u8]) -> u64 = "GetProcAddress";
+}
+
+pub const HDR_ARGUMENT: str = "--copy-hdr-screens"
+
+/// A screen that is showing HDR now: its name for Windows, and the light of the white of a window
+/// in thousandths of 80 nits.
+pub struct HdrScreen { name: Vec<u32>, white: u32 }
+
+/// The copy of one screen. Each pixel is four floats of 16 bits: red, green, blue and alpha.
+pub struct HdrFrame { area: Zone, white: u32, px: Vec<u64> }
+
+pub fn hdr_screens() -> Vec<HdrScreen> needs { Display } {
+    let out: Vec<HdrScreen> = []
+    let n: [u32; 1] = [0u32]
+    let m: [u32; 1] = [0u32]
+    if Display.sizes(2u32, mut n, mut m) != 0i32 || n[0] == 0u32 { return out }
+    let paths: Vec<u32> = Vec.filled(n[0].to_u64() * 18u64, 0u32)
+    let modes: Vec<u32> = Vec.filled(m[0].to_u64() * 16u64 + 1u64, 0u32)
+    if Display.query(2u32, mut n, mut paths.view_of_mut(), mut m, mut modes.view_of_mut(), 0u64) != 0i32 { return out }
+    for i in 0u64..n[0].to_u64() {
+        let p = i * 18u64
+        let colours: [u32; 8] = [9u32, 32u32, paths[p + 5u64], paths[p + 6u64], paths[p + 7u64], 0u32, 0u32, 0u32]
+        // Enabled, and not only managed: a screen with managed colours ends in white, so nothing
+        // is lost.
+        if Display.about(mut colours) != 0i32 || (colours[5] & 6u32) != 2u32 { continue }
+        let name: Vec<u32> = Vec.filled(21u64, 0u32)
+        name[0u64] = 1u32
+        name[1u64] = 84u32
+        name[2u64] = paths[p]
+        name[3u64] = paths[p + 1u64]
+        name[4u64] = paths[p + 2u64]
+        if Display.about(mut name.view_of_mut()) != 0i32 { continue }
+        let white: [u32; 6] = [11u32, 24u32, paths[p + 5u64], paths[p + 6u64], paths[p + 7u64], 0u32]
+        let known = Display.about(mut white) == 0i32 && white[5] > 0u32
+        let text: Vec<u32> = []
+        for j in 5u64..21u64 { text.push(name[j]) }
+        out.push(HdrScreen { name: move text, white: if known { white[5] } else { 1000u32 } })
+    }
+    out
+}
+
+fn system_function(library: str, name: str) -> u64 needs { Display } {
+    let at = Display.library(wide(library).view_of(), 0u64, 0x800u32)
+    if at == 0u64 { return 0u64 }
+    Display.function(at, "$name\0")
+}
+
+/// The copies of the HDR screens. Rotated ones are left out: their copies come unrotated.
+fn copy_hdr_frames(screens: Vec<HdrScreen>) -> Vec<HdrFrame> needs { Win, Mem, Com, Display } {
+    let out: Vec<HdrFrame> = []
+    let make = system_function("dxgi.dll", "CreateDXGIFactory1")
+    let factory: [u64; 1] = [0u64]
+    if make == 0u64 || Com.made(make, guid("770aae78-f26f-4dba-a829-253c83d1b387"), mut factory) < 0i32 { return out }
+    for a in 0u32..64u32 {
+        let adapter: [u64; 1] = [0u64]
+        if Com.get_kind(slot(factory[0], 12u64), factory[0], a, mut adapter) < 0i32 { break }
+        for o in 0u32..64u32 {
+            let output: [u64; 1] = [0u64]
+            if Com.get_kind(slot(adapter[0], 7u64), adapter[0], o, mut output) < 0i32 { break }
+            let about: [u32; 24] = [0u32; 24]
+            let _ = Com.describe(slot(output[0], 7u64), output[0], mut about)
+            for s in screens {
+                let same = about[21] <= 1u32
+                for i in 0u64..16u64 { if about[i] != s.name[i] { same = false } }
+                if !same { continue }
+                let area = Zone { left: signed_of(about[16]), top: signed_of(about[17]), right: signed_of(about[18]), bottom: signed_of(about[19]) }
+                let screen = as_interface(output[0], guid("80a07424-ab52-42eb-833c-0c42fd282d98"))
+                if screen != 0u64 {
+                    let px = copy_hdr_screen(adapter[0], screen, area)
+                    if px.len() > 0u64 { out.push(HdrFrame { area, white: s.white, px: move px }) }
+                    release(screen)
+                }
+            }
+            release(output[0])
+        }
+        release(adapter[0])
+    }
+    release(factory[0])
+    out
+}
+
+fn signed_of(v: u32) -> i32 { if v > 2147483647u32 { (v.to_i64() - 4294967296i64).to_i32() } else { v.to_i32() } }
+
+/// The light of every pixel of a screen, or nothing.
+fn copy_hdr_screen(adapter: u64, screen: u64, area: Zone) -> Vec<u64> needs { Win, Mem, Com, Display } {
+    let out: Vec<u64> = []
+    let make = system_function("d3d11.dll", "D3D11CreateDevice")
+    let device: [u64; 1] = [0u64]
+    let context: [u64; 1] = [0u64]
+    if make == 0u64 || Com.device(make, adapter, 0u32, 0u64, 0u32, 0u64, 0u32, 7u32, mut device, 0u64, mut context) < 0i32 { return out }
+    let copies: [u64; 1] = [0u64]
+    let formats: [u32; 1] = [10u32]
+    if Com.duplicate(slot(screen, 26u64), screen, device[0], 0u32, 1u32, formats, mut copies) >= 0i32 {
+        // The first answers can come before there is an image.
+        for _ in 0u64..5u64 {
+            let about: [u64; 6] = [0u64; 6]
+            let image: [u64; 1] = [0u64]
+            if Com.frame(slot(copies[0], 8u64), copies[0], 100u32, mut about, mut image) < 0i32 { continue }
+            if about[0] != 0u64 {
+                let texture = as_interface(image[0], guid("6f15aaf2-d208-4e89-9ab4-489535d34f9c"))
+                out = read_texture(device[0], context[0], texture, area)
+                release(texture)
+                release(image[0])
+                break
+            }
+            release(image[0])
+            let _ = Com.plain(slot(copies[0], 14u64), copies[0])
+        }
+        release(copies[0])
+    }
+    release(context[0])
+    release(device[0])
+    out
+}
+
+fn read_texture(device: u64, context: u64, texture: u64, area: Zone) -> Vec<u64> needs { Mem, Com } {
+    let w = area.width().to_u64()
+    let h = area.height().to_u64()
+    let about: [u32; 11] = [0u32; 11]
+    if texture == 0u64 { return [] }
+    let _ = Com.describe(slot(texture, 10u64), texture, mut about)
+    if about[0].to_u64() != w || about[1].to_u64() != h || about[4] != 10u32 { return [] }
+    about[7] = 3u32
+    about[8] = 0u32
+    about[9] = 0x20000u32
+    about[10] = 0u32
+    let readable: [u64; 1] = [0u64]
+    if Com.texture(slot(device, 5u64), device, about, 0u64, mut readable) < 0i32 { return [] }
+    let _ = Com.copy_all(slot(context, 47u64), context, readable[0], texture)
+    let mapped: [u64; 2] = [0u64, 0u64]
+    let px: Vec<u64> = []
+    if Com.map(slot(context, 14u64), context, readable[0], 0u32, 1u32, 0u32, mut mapped) >= 0i32 {
+        px = Vec.filled(w * h, 0u64)
+        let to = Mem.address64(px.view_of(), px.view_of(), 0u64)
+        for y in 0u64..h { let _ = Mem.move_bytes(to + y * w * 8u64, mapped[0] + y * (mapped[1] & 0xFFFFFFFFu64), w * 8u64) }
+        let _ = Com.unmap(slot(context, 15u64), context, readable[0], 0u32)
+    }
+    release(readable[0])
+    px
+}
+
+/// The other side: copy the HDR screens, read which part is wanted, and write it.
+pub fn copy_hdr_screens() -> u8 needs { Win, Mem, Com, Ocr, Display } {
+    let _ = Win.dpi_aware(-4i64)
+    let input = Ocr.standard(-10i32)
+    let output = Ocr.standard(-11i32)
+    let frames = copy_hdr_frames(hdr_screens())
+    if !send_all(output, [1u8]) { return 1u8 }
+    let .Some(asked) = receive_exactly(input, 16u64) else { return 1u8 }
+    let part = sized(number_at(asked, 0u64), number_at(asked, 4u64), number_at(asked, 8u64), number_at(asked, 12u64))
+    for f in frames {
+        let z = part.shared(f.area)
+        if z.is_empty() { continue }
+        let head: Vec<u8> = []
+        for v in [z.left, z.top, z.width(), z.height(), f.white.to_i32()] { push_number(mut head, v) }
+        if !send_all(output, head.view_of()) { return 1u8 }
+        for y in z.top..z.bottom {
+            let at = (y - f.area.top).to_u64() * f.area.width().to_u64() + (z.left - f.area.left).to_u64()
+            let row: Vec<u8> = Vec.with_capacity(z.width().to_u64() * 8u64)
+            for x in 0u64..z.width().to_u64() { let v = f.px[at + x]; for s in [0u64, 8u64, 16u64, 24u64, 32u64, 40u64, 48u64, 56u64] { row.push(((v >> s) & 255u64).to_u8()) } }
+            if !send_all(output, row.view_of()) { return 1u8 }
+        }
+    }
+    0u8
+}
+
+fn number_at(b: Vec<u8>, at: u64) -> i32 { signed_of(b[at].to_u32() | (b[at + 1u64].to_u32() << 8u32) | (b[at + 2u64].to_u32() << 16u32) | (b[at + 3u64].to_u32() << 24u32)) }
+fn push_number(mut out: Vec<u8>, v: i32) { let n = (v.to_i64() & 0xFFFFFFFFi64).to_u64(); for s in [0u64, 8u64, 16u64, 24u64] { out.push(((n >> s) & 255u64).to_u8()) } }
+
+/// Ask the process that copied the HDR screens for a part of them.
+pub fn ask_hdr(mut p: Helper, part: Zone) -> Vec<HdrFrame> needs { Win, Ocr } {
+    let out: Vec<HdrFrame> = []
+    let ask: Vec<u8> = []
+    for v in [part.left, part.top, part.width(), part.height()] { push_number(mut ask, v) }
+    if !send_all(p.input, ask.view_of()) { return out }
+    loop {
+        let .Some(head) = receive_exactly(p.output, 20u64) else { break }
+        let area = sized(number_at(head, 0u64), number_at(head, 4u64), number_at(head, 8u64), number_at(head, 12u64))
+        if area.is_empty() { break }
+        let n = area.width().to_u64() * area.height().to_u64()
+        let .Some(bytes) = receive_exactly(p.output, n * 8u64) else { break }
+        let px: Vec<u64> = Vec.with_capacity(n)
+        for i in 0u64..n { let v: u64 = 0u64; for j in 0u64..8u64 { v = v | (bytes[i * 8u64 + j].to_u64() << (j * 8u64)) }; px.push(v) }
+        out.push(HdrFrame { area, white: number_at(head, 16u64).to_u32(), px: move px })
+    }
+    out
+}
+
+// ---- Correcting the ordinary copy ----
+
+/// The white of a window, as light. For HDR content it is worth 80 nits.
+const BRIGHT: u64 = 65536u64
+/// Darker than this keeps its light exactly. The rest is compressed.
+const KNEE: u64 = 39321u64
+
+/// The light of a 16-bit float, where negative means a colour outside the usual ones.
+fn light_of(half: u64, white: u32) -> u64 {
+    if (half & 0x8000u64) != 0u64 { return 0u64 }
+    let e = half >> 10u64
+    let f = half & 1023u64
+    let mantissa = if e == 0u64 { f } else { f | 1024u64 }
+    let power = if e == 0u64 { 1u64 } else { e }
+    let light = if power >= 9u64 { mantissa << (power - 9u64) } else { mantissa >> (9u64 - power) }
+    // Brighter than this many whites is all the same.
+    std.num.min(light * 1000u64 / std.num.max(white, 1u32).to_u64(), BRIGHT * 25u64 / 2u64)
+}
+
+fn lights_of(px: u64, white: u32) -> [u64; 3] { [light_of(px & 65535u64, white), light_of((px >> 16u64) & 65535u64, white), light_of((px >> 32u64) & 65535u64, white)] }
+
+/// Conversions between the 256 steps of a colour channel and light.
+struct Steps { light: Vec<u64>, colours: Vec<u8> }
+
+fn step_light(step: f64) -> f64 { let v = step / 255.0f64; (if v <= 0.04045f64 { v / 12.92f64 } else { std.f64.pow((v + 0.055f64) / 1.055f64, 2.4f64) }) * 65536.0f64 }
+
+fn steps_of_light() -> Steps {
+    let light: Vec<u64> = []
+    let colours: Vec<u8> = Vec.with_capacity(65537u64)
+    let step: u64 = 0u64
+    for i in 0u64..65537u64 {
+        let v = i.to_f64()
+        while light.len() < 256u64 && step_light(light.len().to_f64()) <= v + 0.5f64 { light.push(i) }
+        while step < 255u64 && step_light(step.to_f64() + 0.5f64) <= v { step += 1u64 }
+        colours.push(step.to_u8())
+    }
+    Steps { light: move light, colours: move colours }
+}
+
+fn Steps.colour(s: Steps, light: [u64; 3]) -> u32 {
+    let out: u32 = 0u32
+    for l in light { out = (out << 8u32) | if l < s.colours.len() { s.colours[l].to_u32() } else { 255u32 } }
+    out
+}
+
+fn nearly(a: u32, b: u32) -> bool {
+    for shift in [16u32, 8u32, 0u32] {
+        let x = (a >> shift) & 255u32
+        let y = (b >> shift) & 255u32
+        if (if x > y { x - y } else { y - x }) > 6u32 { return false }
+    }
+    true
+}
+
+fn up_to_white(l: [u64; 3]) -> [u64; 3] { [std.num.min(l[0], BRIGHT), std.num.min(l[1], BRIGHT), std.num.min(l[2], BRIGHT)] }
+fn strongest(l: [u64; 3]) -> u64 { std.num.max(std.num.max(l[0], l[1]), l[2]) }
+
+/// Whether the ordinary copy shows another brightness than the screen did. What moved between the
+/// two copies matches neither scale, and stays as the first one saw it.
+fn Steps.is_wrong(s: Steps, px: u64, white: u32, colour: u32) -> bool {
+    let shown = lights_of(px, white)
+    // Rounding can leave plain white slightly above itself.
+    if nearly(s.colour(up_to_white(shown)), colour) { return strongest(shown) > BRIGHT * 21u64 / 20u64 }
+    nearly(s.colour(up_to_white(lights_of(px, 1000u32))), colour)
+}
+
+/// Compress light so that `peak` becomes white. It never makes a pixel darker than a dimmer one.
+fn compressed(light: u64, peak: u64) -> u64 {
+    if light <= KNEE || peak <= BRIGHT { return light }
+    let room = BRIGHT - KNEE
+    let over = light - KNEE
+    let most = peak - KNEE
+    let base = room * over / (room + over)
+    KNEE + base + base * (over * room / most) / most
+}
+
+fn right_light(s: Steps, frames: Vec<HdrFrame>, x: i32, y: i32, colour: u32) -> Option<[u64; 3]> {
+    for f in frames {
+        if !f.area.holds(Spot { x, y }) { continue }
+        let px = f.px[(y - f.area.top).to_u64() * f.area.width().to_u64() + (x - f.area.left).to_u64()]
+        return if s.is_wrong(px, f.white, colour) { .Some(lights_of(px, f.white)) } else { .None }
+    }
+    .None
+}
+
+/// Give the HDR content of `part` the brightness it had on the screen. When something is brighter
+/// than the white of a window, the whole picture gives up a little to make room for it.
+pub fn correct_hdr(mut shot: Shot, part: Zone, frames: Vec<HdrFrame>) {
+    if frames.len() == 0u64 { return }
+    let z = part.shared(shot.area)
+    let s = steps_of_light()
+    let found: u64 = 0u64
+    let peak = BRIGHT
+    let wide = shot.area.width().to_u64()
+    for y in z.top..z.bottom { for x in z.left..z.right {
+        let c = shot.px[(y - shot.area.top).to_u64() * wide + (x - shot.area.left).to_u64()] & 0xFFFFFFu32
+        if right_light(s, frames, x, y, c) is .Some(l) { found += 1u64; peak = std.num.max(peak, strongest(l)) }
+    } }
+    // A handful of pixels is not worth changing the whole picture.
+    if found == 0u64 || found * 1000u64 < z.width().to_u64() * z.height().to_u64() { return }
+    for y in z.top..z.bottom { for x in z.left..z.right {
+        let at = (y - shot.area.top).to_u64() * wide + (x - shot.area.left).to_u64()
+        let c = shot.px[at] & 0xFFFFFFu32
+        let l = right_light(s, frames, x, y, c) ?? [s.light[((c >> 16u32) & 255u32).to_u64()], s.light[((c >> 8u32) & 255u32).to_u64()], s.light[(c & 255u32).to_u64()]]
+        let top = std.num.max(strongest(l), 1u64)
+        let goal = compressed(top, peak)
+        shot.px[at] = s.colour([l[0] * goal / top, l[1] * goal / top, l[2] * goal / top])
+    } }
+}
+
+/// A 16-bit float with a value of a few thousandths of precision, for the tests.
+fn half_float(v: f64) -> u64 {
+    let e: u64 = 15u64
+    let m = v
+    while m >= 2.0f64 { m = m / 2.0f64; e += 1u64 }
+    while m < 1.0f64 && e > 1u64 { m = m * 2.0f64; e -= 1u64 }
+    (e << 10u64) | ((m - 1.0f64) * 1024.0f64).to_u64()
+}
+fn grey_light(v: f64) -> u64 { let h = half_float(v); h | (h << 16u64) | (h << 32u64) }
+
+test "hdr: ordinary windows stay as they are, and bright content gets its light back" {
+    let s = steps_of_light()
+    assert s.light.len() == 256u64 && s.colours[65536u64] == 255u8 && s.colour([BRIGHT, 0u64, BRIGHT]) == 0xFF00FFu32
+    let area = sized(0i32, 0i32, 10i32, 10i32)
+    // White of a window at 200 nits: 2.5 times 80.
+    let plain_px: Vec<u64> = Vec.filled(100u64, grey_light(2.5f64))
+    let shot = Shot { area, px: Vec.filled(100u64, 0xFFFFFFu32) }
+    correct_hdr(mut shot, area, [HdrFrame { area, white: 2500u32, px: move plain_px }])
+    assert shot.px[5u64] == 0xFFFFFFu32
+    // 80 nits of an HDR video came out as white, but the screen showed it at 40 % of white.
+    let video: Vec<u64> = Vec.filled(100u64, grey_light(1.0f64))
+    correct_hdr(mut shot, area, [HdrFrame { area, white: 2500u32, px: move video }])
+    assert shot.px[5u64] == s.colour([BRIGHT * 2u64 / 5u64, BRIGHT * 2u64 / 5u64, BRIGHT * 2u64 / 5u64])
+    assert compressed(BRIGHT * 4u64, BRIGHT * 4u64) <= BRIGHT + 1u64 && compressed(1000u64, BRIGHT * 4u64) == 1000u64
+}

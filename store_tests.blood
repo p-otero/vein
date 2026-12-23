@@ -1,0 +1,99 @@
+namespace vein
+
+fn exercise(mut db: Database, images: str) needs { std.sys.Fs, Sql, std.test.Asserts } fails { DbError, std.sys.IoError } {
+    ingest_text(mut db, images, "hola", "Bloc", 1000i64 + RETENTION)?
+    ingest_text(mut db, images, "https://a.es", "", 2000i64 + RETENTION)?
+    ingest_text(mut db, images, "hola", "", 3000i64 + RETENTION)?
+    let png: Vec<u8> = [1, 2, 3]
+    ingest_image(mut db, images, png, 4u32, 5u32, "X", 4000i64 + RETENTION)?
+    let clips = recent_clips(mut db)?
+    assert clips.len() == 3u64
+    assert clips[0u64].kind == .Image && clips[0u64].width == 4i64 && clips[0u64].image_text is .None
+    assert clips[1u64].text == "hola" && clips[1u64].source == "Bloc" && clips[1u64].used == 3000i64 + RETENTION
+    assert clips[2u64].kind == .Link
+    let a = clips[1u64].id
+    let b = clips[2u64].id
+    toggle_pinned(mut db, a)?
+    toggle_pinned(mut db, b)?
+    let pinned = recent_clips(mut db)?
+    assert pinned[0u64].id == a && pinned[1u64].id == b
+    move_pin(mut db, b, true)?
+    let moved = recent_clips(mut db)?
+    assert moved[0u64].id == b
+    set_label(mut db, b, " saludo ")?
+    assert recent_clips(mut db)?[0u64].label == "saludo"
+    set_image_text(mut db, clips[0u64].id, " leído ")?
+    assert (image_text(mut db, clips[0u64].id)? ?? "") == "leído"
+    assert unread_images(mut db)?.len() == 0u64
+    clear_unpinned(mut db, images)?
+    assert recent_clips(mut db)?.len() == 2u64
+    assert !std.sys.Fs.exists("$images\\${clips[0u64].hash}.png")?
+    for i in 0i64..510i64 { ingest_text(mut db, images, "n $i", "", 5000i64 + i + RETENTION)? }
+    assert recent_clips(mut db)?.len() == 502u64
+    ingest_text(mut db, images, "tarde", "", 3i64 * RETENTION)?
+    assert recent_clips(mut db)?.len() == 3u64
+    assert (full_text(mut db, a)? ?? "") == "hola"
+
+    assert load_settings(mut db)?.launcher.display == "Alt+Space"
+    save_launcher_hotkey(mut db, Hotkey { canonical: "ctrl+k", display: "Ctrl+K" })?
+    save_setting(mut db, "search-engine", "Bing")?
+    save_setting(mut db, "check-updates", "0")?
+    set_ignored(mut db, "Secretos", true)?
+    assert is_ignored(mut db, "secretos")?
+    let s = load_settings(mut db)?
+    assert s.launcher.canonical == "ctrl+k" && s.engine == 2u64 && !s.check_updates && s.ignored.len() == 1u64
+
+    save_command_alias(mut db, "snippets", "sn")?
+    record_command_use(mut db, "snippets", 7i64)?
+    save_command_hotkey(mut db, "snippets", Hotkey { canonical: "a", display: "A" })?
+    let state = command_state(mut db, "snippets")?
+    assert state.alias == "sn" && state.uses == 1i64 && state.used == 7i64 && state.hotkey.display == "A"
+
+    assert save_snippet(mut db, 0i64, "firma", "Un saludo", 1i64)?
+    let one = load_snippets(mut db)?[0u64].id
+    assert (use_snippet(mut db, one)? ?? "") == "Un saludo"
+    assert load_snippets(mut db)?[0u64].uses == 1i64
+    assert !save_snippet(mut db, 99i64, "x", "y", 1i64)?
+    delete_snippet(mut db, one)?
+    assert load_snippets(mut db)?.len() == 0u64
+
+    save_discovery(mut db, [App { id: "a", name: "Bloc", target: "bloc" }, App { id: "b", name: "arte", target: "arte" }, App { id: "a", name: "Otro", target: "x" }], 50i64)?
+    record_app_use(mut db, "a", 9i64)?
+    save_app_alias(mut db, "a", "bl")?
+    assert save_app_hotkey(mut db, "a", Hotkey { canonical: "z", display: "Z" })? == ""
+    assert save_app_hotkey(mut db, "b", Hotkey { canonical: "z", display: "Z" })? == "a"
+    let apps = load_apps(mut db)?
+    assert apps.len() == 2u64 && apps[0u64].name == "arte" && apps[1u64].alias == "bl" && apps[1u64].uses == 1i64
+    save_discovery(mut db, [App { id: "b", name: "arte", target: "arte" }], 60i64)?
+    assert load_apps(mut db)?.len() == 1u64 && apps_refreshed_at(mut db)? == 60i64
+}
+
+test "store: schema, clips, retention, pins, settings, snippets and applications" {
+    provide { std.sys.Host, Sql } {
+        let dir = std.r#test.TempDir.with_prefix("esk")?
+        defer std.r#test.TempDir.close(move dir)?
+        let images = dir.join("img")?
+        let db = open_store(dir.join("a.db")?)?
+        defer Database.close(db)
+        exercise(mut db, images)?
+    }
+}
+
+test "core: kinds, colours, addresses, versions and navigation" {
+    assert kind_of_text("https://x.com/a") == .Link && kind_of_text("www.casa.es") == .Link
+    assert kind_of_text("#ff8800") == .Color && kind_of_text("rgb(1, 2, 3)") == .Color && kind_of_text("#ff88zz") == .Text
+    assert kind_of_text("fn main() {\n}\n") == .Code && kind_of_text("una frase normal.\nY otra.") == .Text
+    assert (parse_color("#f80") ?? 0u32) == 16746496u32
+    assert (address("claude.ai/new") ?? "") == "https://claude.ai/new" && address("notas.txt") is .None
+    assert (address("localhost:3000") ?? "") == "http://localhost:3000" && address("a.com:99999") is .None
+    assert web_pages("hola qué", 0u64)[0u64].url == "https://www.google.com/search?q=hola%20qu%C3%A9"
+    assert is_newer("v1.10.0", "1.9.9") && !is_newer("1.0", "0.9.0") && (release_version("v1.2.3") ?? "") == "1.2.3"
+    let nav = Nav {}
+    nav.set_text("abc")
+    nav.open(.Clipboard, .Root)
+    nav.set_text("x")
+    assert nav.escape() == .ClearQuery && nav.escape() == .ViewChanged && nav.text() == "abc"
+    nav.step(false, 5u64, 0u64)
+    assert nav.selected == 4u64
+    assert section_of(false, 10i64, 100i64 + DAY) == .ThisWeek
+}

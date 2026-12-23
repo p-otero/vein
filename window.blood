@@ -1,0 +1,168 @@
+/// The two windows of the program: the launcher, and one that is never seen and gets what
+/// Windows has to say (shortcuts, the notification area and the clipboard).
+namespace vein
+
+const RELAYED: u32 = 0x8400u32
+const TRAY_MESSAGE: u32 = 0x8001u32
+/// A worker left something to read.
+const NEWS_MESSAGE: u32 = 0x8002u32
+
+const CLASS_NAME: str = "VeinWindow"
+
+/// Windows calls this function directly for some messages. The ones the launcher needs go to the
+/// queue, so all the work happens in one place.
+@c_fn("vein_window")
+fn on_window_message(h: u64, m: u32, w: u64, l: i64) -> i64 needs { Win, Mem, Uia } {
+    // An assistive program asks what the window is.
+    if m == 0x3Du32 && (l & 0xFFFFFFFFi64) == 0xFFFFFFE7i64 { return introduce(h, w, l) }
+    // Nothing erases the window nor paints a frame: the launcher covers it all.
+    if m == 0x14u32 { return 1i64 }
+    if m == 0x83u32 && w != 0u64 { return 0i64 }
+    if m == 0x20u32 && (l & 65535i64) == 1i64 { return 1i64 }
+    if m == 0x0Fu32 { let _ = Win.validate(h, 0u64) }
+    let relayed = m == 0x0Fu32 || m == 0x10u32 || m == 0x06u32 || m == 0x2E0u32 || m == 0x16u32 || m == 0x31Du32
+    if relayed || m >= 0xC000u32 || m == TRAY_MESSAGE {
+        // The messages with a name of their own have no fixed number, so it goes with them.
+        if m >= 0xC000u32 { let _ = Win.post(h, RELAYED + 0x3FFu32, m.to_u64(), l) } else { let _ = Win.post(h, RELAYED + (m & 0x3FFu32), w, l) }
+    }
+    if m == 0x10u32 || m == 0x0Fu32 { return 0i64 }
+    Win.default(h, m, w, l)
+}
+
+pub fn register_window() needs { Win, Mem } {
+    let icon = Win.image(Win.module(0u64), 1u64, 1u32, 0i32, 0i32, 0x8040u32)
+    let class: [u64; 9] = [0u64, Win.window_proc().raw(), 0u64, Win.module(0u64), icon, Win.cursor(0u64, 32512u64), 0u64, 0u64, kept(CLASS_NAME)]
+    let _ = Win.register(class)
+}
+
+pub fn control_window() -> u64 needs { Win } {
+    Win.create(0u32, wide(CLASS_NAME).view_of(), wide("Vein control").view_of(), 0x80000000u32, 0i32, 0i32, 0i32, 0i32, 0u64, 0u64, Win.module(0u64), 0u64)
+}
+
+/// A window with no frame. The caption style only gives it the shadow and the animations.
+pub fn launcher_window() -> u64 needs { Win } {
+    let h = Win.create(0x80u32, wide(CLASS_NAME).view_of(), wide("Vein").view_of(), 0x80C00000u32, 0i32, 0i32, 10i32, 10i32, 0u64, 0u64, Win.module(0u64), 0u64)
+    let _ = Win.dwm_set(h, 33u32, [2i32], 4u32)
+    let _ = Win.dwm_set(h, 20u32, [1i32], 4u32)
+    let margins: [i32; 4] = [0i32, 0i32, 1i32, 0i32]
+    let _ = Win.dwm_frame(h, margins)
+    h
+}
+
+/// Centre the window on its screen. Returns its scale and its size in pixels.
+pub fn centre(h: u64) -> (f32, i32, i32) needs { Win } {
+    let info: [i32; 10] = [40i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32]
+    let _ = Win.monitor_info(Win.monitor(h, 1u32), mut info)
+    // The scale of the screen is only known once the window is there.
+    let _ = Win.place(h, 0i64, (info[1] + info[3]) / 2i32, (info[2] + info[4]) / 2i32, 10i32, 10i32, 0x14u32)
+    let scale = std.num.max(Win.dpi(h), 96u32).to_f32() / 96.0
+    let w = std.f32.round(WIDTH * scale).to_i32()
+    let t = std.f32.round(HEIGHT * scale).to_i32()
+    let _ = Win.place(h, 0i64, info[1] + (info[3] - info[1] - w) / 2i32, info[2] + (info[4] - info[2] - t) / 2i32, w, t, 0x34u32)
+    (scale, w, t)
+}
+
+/// Copy the pixels to the window.
+pub fn present(h: u64, c: Canvas) needs { Win } {
+    let d = Win.screen_dc(h)
+    let _ = Win.put_pixels(d, 0i32, 0i32, c.width.to_u32(), c.height.to_u32(), 0i32, 0i32, 0u32, c.height.to_u32(), c.px.view_of(), image_header(c.width, c.height), 0u32)
+    let _ = Win.release_dc(h, d)
+}
+
+/// Whether a key is held down.
+pub fn held(vk: i32) -> bool needs { Win } { Win.key_state(vk) < 0i16 }
+
+// ---- One instance ----
+
+/// Single-instance kernel object names for Vein.
+pub fn instance_name(suffix: str, what: str) -> str { "Local\\Vein.SingleInstance$suffix.$what" }
+
+/// The event another instance sets to ask for the launcher, or zero when this one is that other.
+pub fn claim_instance(suffix: str) -> u64 needs { Win } {
+    let m = Win.mutex(0u64, 0i32, wide(instance_name(suffix, "Mutex")).view_of())
+    let exists = Win.last_error() == 183u32
+    let e = Win.event(0u64, 0i32, 0i32, wide(instance_name(suffix, "Activate")).view_of())
+    if m != 0u64 && exists {
+        let _ = Win.allow_foreground(4294967295u32)
+        let _ = Win.set_event(e)
+        return 0u64
+    }
+    e
+}
+
+// ---- Starting with Windows ----
+
+const RUN_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+const RUN_NAME: str = "Vein"
+
+pub fn program_path() -> str needs { Win } {
+    let path: Vec<u16> = Vec.filled(2048u64, 0u16)
+    let _ = Win.program_path(0u64, mut path.view_of_mut(), 2048u32)
+    narrow(path.view_of())
+}
+
+fn startup_command() -> str needs { Win } { "\"${program_path()}\" --startup" }
+
+pub fn starts_with_windows() -> bool needs { Win } {
+    let key: [u64; 1] = [0u64]
+    if Win.open_key(-2147483647i64, wide(RUN_KEY).view_of(), 0u32, 0x20019u32, mut key) != 0i32 { return false }
+    let data: Vec<u16> = Vec.filled(4096u64, 0u16)
+    let n: [u32; 1] = [8190u32]
+    let kind: [u32; 1] = [0u32]
+    let read = Win.read_value(key[0], wide(RUN_NAME).view_of(), 0u64, mut kind, mut data.view_of_mut(), mut n)
+    let _ = Win.close_key(key[0])
+    read == 0i32 && narrow(data.view_of()) == startup_command()
+}
+
+pub fn start_with_windows(on: bool) needs { Win } {
+    let key: [u64; 1] = [0u64]
+    if Win.open_key(-2147483647i64, wide(RUN_KEY).view_of(), 0u32, 2u32, mut key) != 0i32 { return }
+    if on {
+        let data = wide(startup_command())
+        let _ = Win.write_value(key[0], wide(RUN_NAME).view_of(), 0u32, 1u32, data.view_of(), data.len().to_u32() * 2u32)
+    } else { let _ = Win.drop_value(key[0], wide(RUN_NAME).view_of()) }
+    let _ = Win.close_key(key[0])
+}
+
+// ---- Notification area ----
+
+fn put32(mut to: Vec<u8>, at: u64, v: u32) {
+    for i in 0u64..4u64 { to[at + i] = ((v >> (i.to_u32() * 8u32)) & 255u32).to_u8() }
+}
+fn put64(mut to: Vec<u8>, at: u64, v: u64) {
+    for i in 0u64..8u64 { to[at + i] = ((v >> (i.to_u32() * 8u32)) & 255u64).to_u8() }
+}
+
+/// Add the icon to the notification area, or take it away.
+pub fn tray(h: u64, icon: u64, add: bool) -> bool needs { Win } {
+    let data: Vec<u8> = Vec.filled(976u64, 0u8)
+    put32(mut data, 0u64, 976u32)
+    put64(mut data, 8u64, h)
+    put32(mut data, 16u64, 1u32)
+    put32(mut data, 20u64, 7u32)
+    put32(mut data, 24u64, TRAY_MESSAGE)
+    put64(mut data, 32u64, icon)
+    let tip = wide("Vein")
+    for i in 0u64..tip.len() { data[40u64 + i * 2u64] = (tip[i] & 255u16).to_u8(); data[41u64 + i * 2u64] = (tip[i] >> 8u16).to_u8() }
+    Win.notify(if add { 0u32 } else { 2u32 }, data.view_of()) != 0i32
+}
+
+pub enum TrayChoice { None, Open, Quit }
+
+pub fn tray_menu(h: u64) -> TrayChoice needs { Win } {
+    let menu = Win.menu()
+    if menu == 0u64 { return .None }
+    let started = starts_with_windows()
+    let _ = Win.menu_item(menu, 0u32, 1u64, wide("Open Vein").view_of())
+    let _ = Win.menu_item(menu, if started { 8u32 } else { 0u32 }, 2u64, wide("Start with Windows").view_of())
+    let _ = Win.menu_item(menu, 0x800u32, 0u64, wide("").view_of())
+    let _ = Win.menu_item(menu, 0u32, 3u64, wide("Quit").view_of())
+    let p: [i32; 2] = [0i32, 0i32]
+    let _ = Win.cursor_place(mut p)
+    let _ = Win.set_foreground(h)
+    let choice = Win.pick_menu(menu, 0x122u32, p[0], p[1], 0i32, h, 0u64)
+    let _ = Win.post(h, 0u32, 0u64, 0i64)
+    let _ = Win.drop_menu(menu)
+    if choice == 2i32 { start_with_windows(!started) }
+    if choice == 1i32 { .Open } else if choice == 3i32 { .Quit } else { .None }
+}

@@ -1,0 +1,548 @@
+/// History, settings, snippets and applications in the same SQLite file and schema as always.
+/// Everything here runs outside the window thread.
+namespace vein
+
+const MAX_UNPINNED: i64 = 500i64
+/// Images are much larger than text, so they have a tighter limit of their own.
+const MAX_UNPINNED_IMAGES: i64 = 100i64
+const RETENTION: i64 = 30i64 * 86400000i64
+/// How much of each text stays in memory to list and search it.
+pub const LIST_CHARS: u64 = 2000u64
+
+pub struct Clip {
+    id: i64 = 0i64
+    /// The start of the text; empty for images.
+    text: str = ""
+    kind: ClipKind = .Text
+    hash: str = ""
+    created: i64 = 0i64
+    used: i64 = 0i64
+    uses: i64 = 0i64
+    pinned: bool = false
+    source: str = ""
+    chars: i64 = 0i64
+    label: str = ""
+    pin_order: i64 = 0i64
+    width: i64 = 0i64
+    height: i64 = 0i64
+    bytes: i64 = 0i64
+    /// The start of the text found in an image; `None` until somebody reads it.
+    image_text: Option<str> = .None
+}
+
+/// What the fuzzy search looks at.
+pub fn Clip.haystack(c: Clip) -> str {
+    let out = std.text.Builder.new()
+    out.push_str(c.label)
+    out.push_str(" ")
+    out.push_str(c.text)
+    if c.kind == .Image { out.push_str("image ${c.width}x${c.height}") }
+    if c.image_text is .Some(found) { out.push_str(" "); out.push_str(found) }
+    if c.source.len() > 0u64 { out.push_str(" "); out.push_str(c.source) }
+    out.finish()
+}
+
+@derive(Eq) pub struct Hotkey { canonical: str = "", display: str = "" }
+pub fn Hotkey.is_set(h: Hotkey) -> bool { h.canonical.len() > 0u64 }
+
+pub struct Snippet { id: i64, name: str, text: str, uses: i64 }
+
+pub struct Settings {
+    launcher: Hotkey = Hotkey { canonical: "alt+Space", display: "Alt+Space" }
+    check_updates: bool = true
+    engine: u64 = 0u64
+    ignored: Vec<str> = []
+}
+
+pub struct CommandState { hotkey: Hotkey = Hotkey {}, alias: str = "", uses: i64 = 0i64, used: i64 = 0i64 }
+
+pub struct App {
+    id: str
+    name: str
+    subtitle: str = ""
+    packaged: bool = false
+    target: str = ""
+    /// Whether `target` is an `AppUserModelID` and not the path of a program.
+    aumid: bool = true
+    path: str = ""
+    arguments: str = ""
+    folder: str = ""
+    alias: str = ""
+    hotkey: Hotkey = Hotkey {}
+    uses: i64 = 0i64
+    used: i64 = 0i64
+}
+
+pub fn App.supports_admin(a: App) -> bool { !a.packaged && a.path.len() > 0u64 }
+
+fn t(s: str) -> Value { .Text(s.clone()) }
+fn n(i: i64) -> Value { .Int(i) }
+fn opt(s: str) -> Value { if s.len() > 0u64 { t(s) } else { .Null } }
+
+fn cell(rows: Rows, r: u64, c: u64) -> Option<u64> {
+    let i = r * rows.columns + c
+    if i < rows.cells.len() { .Some(i) } else { .None }
+}
+
+pub fn cell_text(rows: Rows, r: u64, c: u64) -> str {
+    let .Some(i) = cell(rows, r, c) else { return "" }
+    if rows.cells[i] is .Text(s) { s.clone() } else { "" }
+}
+
+pub fn cell_int(rows: Rows, r: u64, c: u64) -> i64 {
+    let .Some(i) = cell(rows, r, c) else { return 0i64 }
+    if rows.cells[i] is .Int(n) { n } else { 0i64 }
+}
+
+fn cell_null(rows: Rows, r: u64, c: u64) -> bool {
+    let .Some(i) = cell(rows, r, c) else { return true }
+    rows.cells[i] is .Null
+}
+
+pub fn epoch_millis() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000i64 }
+
+/// FNV-1a. It names the image files, so it has to stay the same.
+@overflow(wrap)
+pub fn content_hash(parts: [[u8]]) -> str {
+    let hash: u64 = 14695981039346656037u64
+    for bytes in parts { for b in bytes { hash = (hash ^ b.to_u64()) * 1099511628211u64 } }
+    std.text.fmt_hex_u64(hash, 16u64)
+}
+
+fn kind_name(k: ClipKind) -> str {
+    match k { .Text => "text", .Link => "link", .Code => "code", .Color => "color", .Image => "image" }
+}
+
+fn kind_from(name: str) -> ClipKind {
+    match name { "link" => .Link, "code" => .Code, "color" => .Color, "image" => .Image, _ => .Text }
+}
+
+/// The first `limit` characters.
+pub fn first_chars(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    let at: u64 = 0u64
+    let count: u64 = 0u64
+    while at < text.len() && count < limit {
+        at += std.text.scalar_len(text.byte(at))
+        count += 1u64
+    }
+    if at >= text.len() { text.clone() } else { cut(text, 0u64, at) }
+}
+
+// ---- Opening ----
+
+const SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS clipboard_entries (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  text TEXT NOT NULL UNIQUE,
+  content_hash TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  last_used_at INTEGER NOT NULL,
+  use_count INTEGER NOT NULL DEFAULT 0,
+  pinned INTEGER NOT NULL DEFAULT 0,
+  source_app TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_clipboard_recency ON clipboard_entries(pinned DESC, last_used_at DESC);
+CREATE INDEX IF NOT EXISTS idx_clipboard_hash ON clipboard_entries(content_hash);
+CREATE TABLE IF NOT EXISTS command_config (
+  command_id TEXT PRIMARY KEY,
+  hotkey_canonical TEXT,
+  hotkey_display TEXT,
+  alias TEXT,
+  use_count INTEGER NOT NULL DEFAULT 0,
+  last_used_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS ignored_apps (name TEXT PRIMARY KEY COLLATE NOCASE);
+CREATE TABLE IF NOT EXISTS snippets (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  text TEXT NOT NULL,
+  use_count INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+"""
+
+const APP_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS applications (
+  item_id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  subtitle TEXT,
+  packaging TEXT NOT NULL,
+  launch_target TEXT NOT NULL,
+  launch_is_aumid INTEGER NOT NULL,
+  executable_path TEXT,
+  arguments TEXT,
+  working_directory TEXT
+);
+CREATE TABLE IF NOT EXISTS index_state (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS app_config (item_id TEXT PRIMARY KEY, alias TEXT, hotkey_canonical TEXT, hotkey_display TEXT);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_app_config_hotkey ON app_config(hotkey_canonical) WHERE hotkey_canonical IS NOT NULL;
+CREATE TABLE IF NOT EXISTS app_usage (item_id TEXT PRIMARY KEY, use_count INTEGER NOT NULL DEFAULT 0, last_used_at INTEGER NOT NULL DEFAULT 0);
+"""
+
+/// The names of the columns are looked up in the text that created the table.
+fn has_column(mut db: Database, table: str, column: str) -> bool needs { std.sys.Fs, Sql } fails { DbError } {
+    let rows = db.query("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?1", [t(table)])?
+    cell_text(rows, 0u64, 0u64).contains(column)
+}
+
+fn has_table(mut db: Database, table: str) -> bool needs { std.sys.Fs, Sql } fails { DbError } {
+    db.query("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1", [t(table)])?.len() > 0u64
+}
+
+pub fn open_store(path: str) -> Database needs { std.sys.Fs, Sql } fails { DbError } {
+    let db = Database.open(path)?
+    errdefer Database.close(db)
+    db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA cache_size = -512;")?
+    // Databases that are up to date, almost all of them, are only read.
+    if has_table(mut db, "snippets")? && has_column(mut db, "clipboard_entries", "image_text")? && has_column(mut db, "applications", "working_directory")? && has_column(mut db, "command_config", "alias")? {
+        describe_entries(mut db)?
+        return db
+    }
+    db.exec(SCHEMA)?
+    if !has_column(mut db, "command_config", "alias")? {
+        db.exec("ALTER TABLE command_config ADD COLUMN alias TEXT; ALTER TABLE command_config ADD COLUMN use_count INTEGER NOT NULL DEFAULT 0; ALTER TABLE command_config ADD COLUMN last_used_at INTEGER NOT NULL DEFAULT 0;")?
+    }
+    if !has_column(mut db, "clipboard_entries", "kind")? {
+        db.exec("""
+BEGIN;
+ALTER TABLE clipboard_entries ADD COLUMN kind TEXT NOT NULL DEFAULT 'text';
+ALTER TABLE clipboard_entries ADD COLUMN preview TEXT NOT NULL DEFAULT '';
+ALTER TABLE clipboard_entries ADD COLUMN char_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE clipboard_entries ADD COLUMN label TEXT;
+ALTER TABLE clipboard_entries ADD COLUMN pin_order INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE clipboard_entries ADD COLUMN image_width INTEGER;
+ALTER TABLE clipboard_entries ADD COLUMN image_height INTEGER;
+ALTER TABLE clipboard_entries ADD COLUMN image_bytes INTEGER;
+UPDATE clipboard_entries SET pin_order = 1 + (
+  SELECT COUNT(*) FROM clipboard_entries AS other
+  WHERE other.pinned = 1 AND (other.last_used_at, other.id) > (clipboard_entries.last_used_at, clipboard_entries.id)
+) WHERE pinned = 1;
+COMMIT;
+""")?
+    }
+    if !has_column(mut db, "clipboard_entries", "image_text")? {
+        db.exec("ALTER TABLE clipboard_entries ADD COLUMN image_text TEXT;")?
+    }
+    db.exec("CREATE INDEX IF NOT EXISTS idx_clipboard_undescribed ON clipboard_entries(id) WHERE char_count = 0 AND kind <> 'image';")?
+    db.exec(APP_SCHEMA)?
+    for column in ["arguments", "working_directory"] {
+        if !has_column(mut db, "applications", column)? { db.exec("ALTER TABLE applications ADD COLUMN $column TEXT;")? }
+    }
+    describe_entries(mut db)?
+    db
+}
+
+/// Fill in the kind, start and length of the entries that the first versions wrote.
+fn describe_entries(mut db: Database) needs { std.sys.Fs, Sql } fails { DbError } {
+    let rows = db.query("SELECT id, substr(text, 1, 2000), length(text) FROM clipboard_entries WHERE char_count = 0 AND kind <> 'image'", [])?
+    if rows.len() == 0u64 { return }
+    db.exec("BEGIN")?
+    for r in 0u64..rows.len() {
+        let preview = cell_text(rows, r, 1u64)
+        let _ = db.query("UPDATE clipboard_entries SET kind = ?1, preview = ?2, char_count = ?3 WHERE id = ?4", [t(kind_name(kind_of_text(preview))), t(preview), n(cell_int(rows, r, 2u64)), n(cell_int(rows, r, 0u64))])?
+    }
+    db.exec("COMMIT")?
+}
+
+// ---- Clipboard ----
+
+const COLUMNS: str = "id, preview, content_hash, created_at, last_used_at, use_count, pinned, source_app, kind, char_count, label, pin_order, image_width, image_height, image_bytes, substr(image_text, 1, 2000)"
+
+fn clip_at(rows: Rows, r: u64) -> Clip {
+    Clip {
+        id: cell_int(rows, r, 0u64)
+        text: cell_text(rows, r, 1u64)
+        hash: cell_text(rows, r, 2u64)
+        created: cell_int(rows, r, 3u64)
+        used: cell_int(rows, r, 4u64)
+        uses: cell_int(rows, r, 5u64)
+        pinned: cell_int(rows, r, 6u64) != 0i64
+        source: cell_text(rows, r, 7u64)
+        kind: kind_from(cell_text(rows, r, 8u64))
+        chars: cell_int(rows, r, 9u64)
+        label: cell_text(rows, r, 10u64)
+        pin_order: cell_int(rows, r, 11u64)
+        width: cell_int(rows, r, 12u64)
+        height: cell_int(rows, r, 13u64)
+        bytes: cell_int(rows, r, 14u64)
+        image_text: if cell_null(rows, r, 15u64) { .None } else { .Some(cell_text(rows, r, 15u64)) }
+    }
+}
+
+/// Pinned entries in their own order, then the rest by date.
+pub fn recent_clips(mut db: Database) -> Vec<Clip> needs { std.sys.Fs, Sql } fails { DbError } {
+    let rows = db.query("SELECT $COLUMNS FROM clipboard_entries ORDER BY pinned DESC, CASE WHEN pinned THEN pin_order END, last_used_at DESC, id DESC LIMIT 5000", [])?
+    let clips: Vec<Clip> = Vec.with_capacity(rows.len())
+    for r in 0u64..rows.len() { clips.push(clip_at(rows, r)) }
+    clips
+}
+
+pub fn full_text(mut db: Database, id: i64) -> Option<str> needs { std.sys.Fs, Sql } fails { DbError } {
+    let rows = db.query("SELECT text FROM clipboard_entries WHERE id = ?1 AND kind <> 'image'", [n(id)])?
+    if rows.len() == 0u64 { .None } else { .Some(cell_text(rows, 0u64, 0u64)) }
+}
+
+pub fn image_text(mut db: Database, id: i64) -> Option<str> needs { std.sys.Fs, Sql } fails { DbError } {
+    let rows = db.query("SELECT image_text FROM clipboard_entries WHERE id = ?1 AND image_text <> ''", [n(id)])?
+    if rows.len() == 0u64 { .None } else { .Some(cell_text(rows, 0u64, 0u64)) }
+}
+
+/// Store a text, or bring forward the one that is already there.
+pub fn ingest_text(mut db: Database, images: str, text: str, source: str, now: i64) needs { std.sys.Fs, Sql } fails { DbError } {
+    if text.len() == 0u64 { return }
+    let found = db.query("SELECT id FROM clipboard_entries WHERE text = ?1", [t(text)])?
+    if found.len() > 0u64 {
+        let _ = db.query("UPDATE clipboard_entries SET last_used_at = ?1, source_app = COALESCE(?2, source_app) WHERE id = ?3", [n(now), opt(source), n(cell_int(found, 0u64, 0u64))])?
+    } else {
+        let _ = db.query("INSERT INTO clipboard_entries (text, content_hash, created_at, last_used_at, source_app, kind, preview, char_count) VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?6, ?7)", [t(text), t(content_hash([text])), n(now), opt(source), t(kind_name(kind_of_text(text))), t(first_chars(text, LIST_CHARS)), n(text.char_count().to_i64())])?
+    }
+    apply_retention(mut db, images, now)?
+}
+
+/// Store an image as a PNG file, or bring forward the one that is already there.
+pub fn ingest_image(mut db: Database, images: str, png: Vec<u8>, width: u32, height: u32, source: str, now: i64) needs { std.sys.Fs, Sql } fails { DbError, std.sys.IoError } {
+    let hash = content_hash([png.view_of()])
+    let file = "$images\\$hash.png"
+    if !std.sys.Fs.exists(file)? {
+        std.sys.Fs.make_dir_all(images)?
+        std.sys.Fs.write(file, png)?
+    }
+    let _ = db.query("INSERT INTO clipboard_entries (text, content_hash, created_at, last_used_at, source_app, kind, image_width, image_height, image_bytes) VALUES (?1, ?2, ?3, ?3, ?4, 'image', ?5, ?6, ?7) ON CONFLICT(text) DO UPDATE SET last_used_at = excluded.last_used_at, source_app = COALESCE(excluded.source_app, source_app)", [t("vein-image:$hash"), t(hash), n(now), opt(source), n(width.to_i64()), n(height.to_i64()), n(png.len().to_i64())])?
+    apply_retention(mut db, images, now)?
+}
+
+/// Delete entries and the image files that belonged to them.
+fn delete_where(mut db: Database, images: str, condition: str, params: [Value]) needs { std.sys.Fs, Sql } fails { DbError } {
+    let rows = db.query("DELETE FROM clipboard_entries WHERE $condition RETURNING kind, content_hash", params)?
+    for r in 0u64..rows.len() {
+        if cell_text(rows, r, 0u64) == "image" { std.sys.Fs.remove("$images\\${cell_text(rows, r, 1u64)}.png") ?? () }
+    }
+}
+
+pub fn apply_retention(mut db: Database, images: str, now: i64) needs { std.sys.Fs, Sql } fails { DbError } {
+    delete_where(mut db, images, "pinned = 0 AND last_used_at < ?1", [n(now - RETENTION)])?
+    delete_where(mut db, images, "id IN (SELECT id FROM clipboard_entries WHERE pinned = 0 ORDER BY last_used_at DESC, id DESC LIMIT -1 OFFSET ?1)", [n(MAX_UNPINNED)])?
+    delete_where(mut db, images, "id IN (SELECT id FROM clipboard_entries WHERE pinned = 0 AND kind = 'image' ORDER BY last_used_at DESC, id DESC LIMIT -1 OFFSET ?1)", [n(MAX_UNPINNED_IMAGES)])?
+}
+
+pub fn delete_clip(mut db: Database, images: str, id: i64) needs { std.sys.Fs, Sql } fails { DbError } {
+    delete_where(mut db, images, "id = ?1", [n(id)])?
+}
+
+pub fn clear_unpinned(mut db: Database, images: str) needs { std.sys.Fs, Sql } fails { DbError } {
+    delete_where(mut db, images, "pinned = 0", [])?
+}
+
+pub fn set_label(mut db: Database, id: i64, label: str) needs { std.sys.Fs, Sql } fails { DbError } {
+    let _ = db.query("UPDATE clipboard_entries SET label = ?1 WHERE id = ?2", [opt(label.trim()), n(id)])?
+}
+
+/// Swap a pinned entry with its neighbour.
+pub fn move_pin(mut db: Database, id: i64, up: bool) needs { std.sys.Fs, Sql } fails { DbError } {
+    let rows = db.query("SELECT id FROM clipboard_entries WHERE pinned = 1 ORDER BY pin_order, last_used_at DESC, id DESC", [])?
+    let pins: Vec<i64> = []
+    let from: u64 = rows.len()
+    for r in 0u64..rows.len() {
+        pins.push(cell_int(rows, r, 0u64))
+        if pins[r] == id { from = r }
+    }
+    if from == rows.len() || (up && from == 0u64) || (!up && from + 1u64 >= pins.len()) { return }
+    let to = if up { from - 1u64 } else { from + 1u64 }
+    pins[from] = pins[to]
+    pins[to] = id
+    db.exec("BEGIN")?
+    for i in 0u64..pins.len() {
+        let _ = db.query("UPDATE clipboard_entries SET pin_order = ?1 WHERE id = ?2", [n(i.to_i64() + 1i64), n(pins[i])])?
+    }
+    db.exec("COMMIT")?
+}
+
+pub fn record_clip_use(mut db: Database, id: i64, now: i64) needs { std.sys.Fs, Sql } fails { DbError } {
+    let _ = db.query("UPDATE clipboard_entries SET last_used_at = ?1, use_count = use_count + 1 WHERE id = ?2", [n(now), n(id)])?
+}
+
+/// New pins go last, so the ones already there keep their place.
+pub fn toggle_pinned(mut db: Database, id: i64) needs { std.sys.Fs, Sql } fails { DbError } {
+    let _ = db.query("UPDATE clipboard_entries SET pin_order = CASE WHEN pinned = 0 THEN (SELECT COALESCE(MAX(pin_order), 0) + 1 FROM clipboard_entries WHERE pinned = 1) ELSE 0 END, pinned = 1 - pinned WHERE id = ?1", [n(id)])?
+}
+
+/// Images nobody has read yet, the latest first: identifier and name of the file.
+pub fn unread_images(mut db: Database) -> Vec<(i64, str)> needs { std.sys.Fs, Sql } fails { DbError } {
+    let rows = db.query("SELECT id, content_hash FROM clipboard_entries WHERE kind = 'image' AND image_text IS NULL ORDER BY last_used_at DESC, id DESC", [])?
+    let found: Vec<(i64, str)> = []
+    for r in 0u64..rows.len() { found.push((cell_int(rows, r, 0u64), cell_text(rows, r, 1u64))) }
+    found
+}
+
+pub fn set_image_text(mut db: Database, id: i64, found: str) needs { std.sys.Fs, Sql } fails { DbError } {
+    let _ = db.query("UPDATE clipboard_entries SET image_text = ?1 WHERE id = ?2 AND kind = 'image'", [t(found.trim()), n(id)])?
+}
+
+// ---- Commands and settings ----
+
+pub fn command_state(mut db: Database, key: str) -> CommandState needs { std.sys.Fs, Sql } fails { DbError } {
+    let rows = db.query("SELECT hotkey_canonical, hotkey_display, alias, use_count, last_used_at FROM command_config WHERE command_id = ?1", [t(key)])?
+    if rows.len() == 0u64 { return CommandState {} }
+    CommandState { hotkey: hotkey_at(rows, 0u64, 0u64), alias: cell_text(rows, 0u64, 2u64), uses: cell_int(rows, 0u64, 3u64), used: cell_int(rows, 0u64, 4u64) }
+}
+
+fn hotkey_at(rows: Rows, r: u64, c: u64) -> Hotkey {
+    if cell_null(rows, r, c) || cell_null(rows, r, c + 1u64) { return Hotkey {} }
+    Hotkey { canonical: cell_text(rows, r, c), display: cell_text(rows, r, c + 1u64) }
+}
+
+pub fn command_states(mut db: Database) -> Vec<CommandState> needs { std.sys.Fs, Sql } fails { DbError } {
+    let states: Vec<CommandState> = []
+    for command in commands() { states.push(command_state(mut db, command.key)?) }
+    states
+}
+
+/// An empty shortcut takes away the one there was.
+pub fn save_command_hotkey(mut db: Database, key: str, hotkey: Hotkey) needs { std.sys.Fs, Sql } fails { DbError } {
+    let _ = db.query("INSERT INTO command_config (command_id, hotkey_canonical, hotkey_display) VALUES (?1, ?2, ?3) ON CONFLICT(command_id) DO UPDATE SET hotkey_canonical = excluded.hotkey_canonical, hotkey_display = excluded.hotkey_display", [t(key), opt(hotkey.canonical), opt(hotkey.display)])?
+}
+
+pub fn save_command_alias(mut db: Database, key: str, alias: str) needs { std.sys.Fs, Sql } fails { DbError } {
+    let _ = db.query("INSERT INTO command_config (command_id, alias) VALUES (?1, ?2) ON CONFLICT(command_id) DO UPDATE SET alias = excluded.alias", [t(key), opt(alias)])?
+}
+
+pub fn record_command_use(mut db: Database, key: str, now: i64) needs { std.sys.Fs, Sql } fails { DbError } {
+    let _ = db.query("INSERT INTO command_config (command_id, use_count, last_used_at) VALUES (?1, 1, ?2) ON CONFLICT(command_id) DO UPDATE SET use_count = use_count + 1, last_used_at = excluded.last_used_at", [t(key), n(now)])?
+}
+
+fn setting(mut db: Database, name: str) -> str needs { std.sys.Fs, Sql } fails { DbError } {
+    let rows = db.query("SELECT value FROM settings WHERE name = ?1", [t(name)])?
+    cell_text(rows, 0u64, 0u64)
+}
+
+pub fn save_setting(mut db: Database, name: str, value: str) needs { std.sys.Fs, Sql } fails { DbError } {
+    let _ = db.query("INSERT INTO settings (name, value) VALUES (?1, ?2) ON CONFLICT(name) DO UPDATE SET value = excluded.value", [t(name), t(value)])?
+}
+
+pub fn save_launcher_hotkey(mut db: Database, hotkey: Hotkey) needs { std.sys.Fs, Sql } fails { DbError } {
+    save_setting(mut db, "launcher-hotkey", hotkey.canonical)?
+    save_setting(mut db, "launcher-hotkey-label", hotkey.display)?
+}
+
+pub fn load_settings(mut db: Database) -> Settings needs { std.sys.Fs, Sql } fails { DbError } {
+    let s = Settings {}
+    let canonical = setting(mut db, "launcher-hotkey")?
+    let display = setting(mut db, "launcher-hotkey-label")?
+    if canonical.len() > 0u64 && display.len() > 0u64 { s.launcher = Hotkey { canonical: move canonical, display: move display } }
+    let updates = setting(mut db, "check-updates")?
+    s.check_updates = updates.len() == 0u64 || updates == "1"
+    s.engine = engine_named(setting(mut db, "search-engine")?)
+    let rows = db.query("SELECT name FROM ignored_apps ORDER BY name", [])?
+    for r in 0u64..rows.len() { s.ignored.push(cell_text(rows, r, 0u64)) }
+    s
+}
+
+pub fn is_ignored(mut db: Database, app: str) -> bool needs { std.sys.Fs, Sql } fails { DbError } {
+    db.query("SELECT 1 FROM ignored_apps WHERE name = ?1", [t(app)])?.len() > 0u64
+}
+
+pub fn set_ignored(mut db: Database, app: str, ignored: bool) needs { std.sys.Fs, Sql } fails { DbError } {
+    let _ = db.query(if ignored { "INSERT OR IGNORE INTO ignored_apps (name) VALUES (?1)" } else { "DELETE FROM ignored_apps WHERE name = ?1" }, [t(app)])?
+}
+
+// ---- Snippets ----
+
+pub fn load_snippets(mut db: Database) -> Vec<Snippet> needs { std.sys.Fs, Sql } fails { DbError } {
+    let rows = db.query("SELECT id, name, text, use_count FROM snippets ORDER BY use_count DESC, name COLLATE NOCASE, id", [])?
+    let all: Vec<Snippet> = []
+    for r in 0u64..rows.len() { all.push(Snippet { id: cell_int(rows, r, 0u64), name: cell_text(rows, r, 1u64), text: cell_text(rows, r, 2u64), uses: cell_int(rows, r, 3u64) }) }
+    all
+}
+
+/// Store a new snippet when `id` is zero, or change that one. Returns whether it was there.
+pub fn save_snippet(mut db: Database, id: i64, name: str, text: str, now: i64) -> bool needs { std.sys.Fs, Sql } fails { DbError } {
+    let changed = if id != 0i64 { db.query("UPDATE snippets SET name = ?1, text = ?2, updated_at = ?3 WHERE id = ?4", [t(name), t(text), n(now), n(id)])? }
+    else { db.query("INSERT INTO snippets (name, text, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)", [t(name), t(text), n(now)])? }
+    Sql.changes(db.handle) > 0i32
+}
+
+pub fn delete_snippet(mut db: Database, id: i64) needs { std.sys.Fs, Sql } fails { DbError } {
+    let _ = db.query("DELETE FROM snippets WHERE id = ?1", [n(id)])?
+}
+
+/// Text of a snippet that is about to be used, which counts as one more use.
+pub fn use_snippet(mut db: Database, id: i64) -> Option<str> needs { std.sys.Fs, Sql } fails { DbError } {
+    let rows = db.query("UPDATE snippets SET use_count = use_count + 1 WHERE id = ?1 RETURNING text", [n(id)])?
+    if rows.len() == 0u64 { .None } else { .Some(cell_text(rows, 0u64, 0u64)) }
+}
+
+// ---- Applications ----
+
+pub fn load_apps(mut db: Database) -> Vec<App> needs { std.sys.Fs, Sql } fails { DbError } {
+    let rows = db.query("SELECT a.item_id, a.name, a.subtitle, a.packaging, a.launch_target, a.launch_is_aumid, a.executable_path, a.arguments, a.working_directory, c.alias, c.hotkey_canonical, c.hotkey_display, u.use_count, u.last_used_at FROM applications a LEFT JOIN app_config c ON c.item_id = a.item_id LEFT JOIN app_usage u ON u.item_id = a.item_id ORDER BY a.name COLLATE NOCASE, a.item_id", [])?
+    let apps: Vec<App> = Vec.with_capacity(rows.len())
+    for r in 0u64..rows.len() {
+        apps.push(App {
+            id: cell_text(rows, r, 0u64), name: cell_text(rows, r, 1u64), subtitle: cell_text(rows, r, 2u64)
+            packaged: cell_text(rows, r, 3u64) == "packaged"
+            target: cell_text(rows, r, 4u64), aumid: cell_int(rows, r, 5u64) != 0i64
+            path: cell_text(rows, r, 6u64), arguments: cell_text(rows, r, 7u64), folder: cell_text(rows, r, 8u64)
+            alias: cell_text(rows, r, 9u64), hotkey: hotkey_at(rows, r, 10u64)
+            uses: cell_int(rows, r, 12u64), used: cell_int(rows, r, 13u64)
+        })
+    }
+    apps
+}
+
+pub fn apps_refreshed_at(mut db: Database) -> i64 needs { std.sys.Fs, Sql } fails { DbError } {
+    let rows = db.query("SELECT value FROM index_state WHERE name = 'applications_refreshed_at'", [])?
+    cell_int(rows, 0u64, 0u64)
+}
+
+/// Keep what Windows reported. The first of two applications with the same identity wins, and
+/// whatever disappeared takes its configuration with it.
+pub fn save_discovery(mut db: Database, found: Vec<App>, now: i64) needs { std.sys.Fs, Sql } fails { DbError } {
+    let seen: Set<str> = Set.new()
+    db.exec("BEGIN")?
+    errdefer rollback(mut db)
+    for a in found {
+        if !seen.insert(a.id.clone()) { continue }
+        let values: Vec<Value> = [t(a.id), t(a.name), opt(a.subtitle), t(if a.packaged { "packaged" } else { "classic" }), t(a.target), n(if a.aumid { 1i64 } else { 0i64 }), opt(a.path), opt(a.arguments), opt(a.folder)]
+        let _ = db.query("INSERT INTO applications (item_id, name, subtitle, packaging, launch_target, launch_is_aumid, executable_path, arguments, working_directory) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(item_id) DO UPDATE SET name = excluded.name, subtitle = excluded.subtitle, packaging = excluded.packaging, launch_target = excluded.launch_target, launch_is_aumid = excluded.launch_is_aumid, executable_path = excluded.executable_path, arguments = excluded.arguments, working_directory = excluded.working_directory", values.view_of())?
+    }
+    let rows = db.query("SELECT item_id FROM applications", [])?
+    for r in 0u64..rows.len() {
+        let id = cell_text(rows, r, 0u64)
+        if !seen.contains(id) { let _ = db.query("DELETE FROM applications WHERE item_id = ?1", [t(id)])? }
+    }
+    db.exec("DELETE FROM app_config WHERE item_id NOT IN (SELECT item_id FROM applications); DELETE FROM app_usage WHERE item_id NOT IN (SELECT item_id FROM applications);")?
+    let _ = db.query("INSERT INTO index_state (name, value) VALUES ('applications_refreshed_at', ?1) ON CONFLICT(name) DO UPDATE SET value = excluded.value", [n(now)])?
+    db.exec("COMMIT")?
+}
+
+fn rollback(mut db: Database) needs { std.sys.Fs, Sql } {
+    if (try db.exec("ROLLBACK")) is .Err(_) { return }
+}
+
+fn app_exists(mut db: Database, id: str) -> bool needs { std.sys.Fs, Sql } fails { DbError } {
+    db.query("SELECT 1 FROM applications WHERE item_id = ?1", [t(id)])?.len() > 0u64
+}
+
+pub fn record_app_use(mut db: Database, id: str, now: i64) needs { std.sys.Fs, Sql } fails { DbError } {
+    if !app_exists(mut db, id)? { return }
+    let _ = db.query("INSERT INTO app_usage (item_id, use_count, last_used_at) VALUES (?1, 1, ?2) ON CONFLICT(item_id) DO UPDATE SET use_count = use_count + 1, last_used_at = excluded.last_used_at", [t(id), n(now)])?
+}
+
+pub fn save_app_alias(mut db: Database, id: str, alias: str) needs { std.sys.Fs, Sql } fails { DbError } {
+    if !app_exists(mut db, id)? { return }
+    let _ = db.query("INSERT INTO app_config (item_id, alias) VALUES (?1, ?2) ON CONFLICT(item_id) DO UPDATE SET alias = excluded.alias", [t(id), opt(alias)])?
+}
+
+/// Returns the application that already had the shortcut, if any; then nothing changes.
+pub fn save_app_hotkey(mut db: Database, id: str, hotkey: Hotkey) -> str needs { std.sys.Fs, Sql } fails { DbError } {
+    if !app_exists(mut db, id)? { return "" }
+    if hotkey.is_set() {
+        let other = db.query("SELECT item_id FROM app_config WHERE hotkey_canonical = ?1 AND item_id <> ?2", [t(hotkey.canonical), t(id)])?
+        if other.len() > 0u64 { return cell_text(other, 0u64, 0u64) }
+    }
+    let _ = db.query("INSERT INTO app_config (item_id, hotkey_canonical, hotkey_display) VALUES (?1, ?2, ?3) ON CONFLICT(item_id) DO UPDATE SET hotkey_canonical = excluded.hotkey_canonical, hotkey_display = excluded.hotkey_display", [t(id), opt(hotkey.canonical), opt(hotkey.display)])?
+    ""
+}

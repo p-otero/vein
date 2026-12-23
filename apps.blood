@@ -1,0 +1,230 @@
+/// Installed applications, as the Start menu knows them, and their icons.
+namespace vein
+
+const SHELL_ITEM: str = "43826d1e-e718-42ee-bc55-a1e261c37bfe"
+const SHELL_ITEM_2: str = "7e9fb0d3-919f-4307-ab2e-9b1860310c93"
+const ICON_PIXELS: u32 = 48u32
+
+/// What only the shortcut of the Start menu knows.
+struct Shortcut { name: str, target: str, arguments: str, folder: str }
+
+struct Keys { id: [u32; 5], target: [u32; 5], url: [u32; 5], arguments: [u32; 5] }
+
+fn property_key(name: str) -> [u32; 5] needs { Ole } {
+    let key: [u32; 5] = [0u32; 5]
+    let _ = Ole.property_key(wide(name).view_of(), mut key)
+    key
+}
+
+fn property(item: u64, key: [u32; 5]) -> str needs { Mem, Com, Ole } {
+    let out: [u64; 1] = [0u64]
+    if item == 0u64 || Com.property(slot(item, 17u64), item, key, mut out) < 0i32 { return "" }
+    taken(out[0])
+}
+
+/// Everything in the applications folder of Windows, which has both classic and store ones.
+pub fn installed_apps() -> Vec<App> needs { std.sys.Fs, Win, Mem, Com, Ole } {
+    let keys = Keys { id: property_key("System.AppUserModel.ID"), target: property_key("System.Link.TargetParsingPath"), url: property_key("System.ItemUrl"), arguments: property_key("System.Link.Arguments") }
+    let folder: [u64; 1] = [0u64]
+    if Ole.known_item(guid("1e87508d-89c2-42f0-8a7e-645a0f50ca58"), 0u32, 0u64, guid(SHELL_ITEM), mut folder) < 0i32 { return [] }
+    defer release(folder[0])
+    let list: [u64; 1] = [0u64]
+    if Com.handler(slot(folder[0], 3u64), folder[0], 0u64, guid("94f60519-2850-4924-aa5a-d15e84868039"), guid("70629033-e363-4a28-a567-0db78006e6d7"), mut list) < 0i32 { return [] }
+    defer release(list[0])
+    let shortcuts = start_menu()
+    let apps: Vec<App> = []
+    let seen: Set<str> = Set.new()
+    loop {
+        let items: [u64; 32] = [0u64; 32]
+        let got: [u32; 1] = [0u32]
+        if Com.next(slot(list[0], 3u64), list[0], 32u32, mut items, mut got) < 0i32 || got[0] == 0u32 { return apps }
+        for i in 0u64..got[0].to_u64() {
+            if app_of(items[i], keys, shortcuts.view_of()) is .Some(app) { if seen.insert(app.id.clone()) { apps.push(again(app)) } }
+            release(items[i])
+        }
+    }
+}
+
+fn again(a: App) -> App {
+    App { id: a.id.clone(), name: a.name.clone(), subtitle: a.subtitle.clone(), packaged: a.packaged, target: a.target.clone(), aumid: a.aumid, path: a.path.clone(), arguments: a.arguments.clone(), folder: a.folder.clone() }
+}
+
+fn app_of(item: u64, keys: Keys, shortcuts: [Shortcut]) -> Option<App> needs { Mem, Com, Ole } {
+    let out: [u64; 1] = [0u64]
+    if Com.get_kind(slot(item, 5u64), item, 0u32, mut out) < 0i32 { return .None }
+    let name = taken(out[0])
+    if name.trim().len() == 0u64 { return .None }
+    let details = as_interface(item, guid(SHELL_ITEM_2))
+    if details == 0u64 { return .None }
+    let id = property(details, keys.id)
+    let path = property(details, keys.target)
+    let url = property(details, keys.url)
+    let arguments = property(details, keys.arguments)
+    release(details)
+    let packaged = id.contains("!") && path.len() == 0u64
+    let folder: str = ""
+    if !packaged && shortcut_of(shortcuts, if path.len() > 0u64 { path } else { id }, path.len() > 0u64, name) is .Some(i) {
+        if arguments.len() == 0u64 { arguments = shortcuts[i].arguments.clone() }
+        folder = shortcuts[i].folder.clone()
+    }
+    let key: str = if id.len() > 0u64 { id.clone() } else if path.len() > 0u64 { "exe:${std.text.lower(path)}" } else if url.len() > 0u64 { "url:$url" } else { return .None }
+    let target = if id.len() > 0u64 { id.clone() } else if path.len() > 0u64 { path.clone() } else { url.clone() }
+    .Some(App { id: move key, name: move name, subtitle: if path.len() > 0u64 { folder_of(path) } else { "" }, packaged, target: move target, aumid: id.len() > 0u64, path: move path, arguments: move arguments, folder: move folder })
+}
+
+/// The shortcut that belongs to an application, when there is no doubt about it.
+///
+/// Several shortcuts can open the same program with other arguments, or have the same name, and
+/// one must never lend its arguments to another.
+fn shortcut_of(all: [Shortcut], target: str, sure: bool, name: str) -> Option<u64> {
+    let wanted = std.text.lower(target)
+    let title = std.text.lower(name)
+    let same_target: Vec<u64> = []
+    let same_both: Vec<u64> = []
+    let same_name: Vec<u64> = []
+    for i in 0u64..all.len() {
+        let here = all[i].target.len() > 0u64 && std.text.lower(all[i].target) == wanted
+        let called = std.text.lower(all[i].name) == title
+        if here { same_target.push(i) }
+        if called { same_name.push(i) }
+        if here && called { same_both.push(i) }
+    }
+    if same_target.len() == 1u64 { return .Some(same_target[0u64]) }
+    if same_target.len() > 1u64 {
+        let one = agreed(all, same_both.view_of())
+        return if one is .None { agreed(all, same_target.view_of()) } else { one }
+    }
+    if sure { .None } else { agreed(all, same_name.view_of()) }
+}
+
+/// The first of several shortcuts, if they all do the same.
+fn agreed(all: [Shortcut], which: [u64]) -> Option<u64> {
+    if which.len() == 0u64 { return .None }
+    for i in which { if all[i].arguments != all[which[0]].arguments || all[i].folder != all[which[0]].folder { return .None } }
+    .Some(which[0])
+}
+
+fn start_menu() -> Vec<Shortcut> needs { std.sys.Fs, Mem, Com, Ole } {
+    let found: Vec<Shortcut> = []
+    let maker: [u64; 1] = [0u64]
+    if Ole.make(guid("00021401-0000-0000-c000-000000000046"), 0u64, 1u32, guid("000214f9-0000-0000-c000-000000000046"), mut maker) < 0i32 { return found }
+    defer release(maker[0])
+    let file = as_interface(maker[0], guid("0000010b-0000-0000-c000-000000000046"))
+    if file == 0u64 { return found }
+    defer release(file)
+    let pending: Vec<str> = []
+    for id in ["625b53c3-ab48-4ec1-ba1f-a1ef4146fc19", "a4115719-d62e-491d-aa7c-e74b8be3b067"] {
+        let out: [u64; 1] = [0u64]
+        if Ole.known_path(guid(id), 0u32, 0u64, mut out) >= 0i32 { pending.push(taken(out[0])) }
+    }
+    while pending.len() > 0u64 {
+        let folder = try { pending.pop()? } catch { _ => break }
+        let entries = try { std.sys.Fs.list(folder)? } catch { _ => continue }
+        for e in entries {
+            let path = "$folder\\${e.name}"
+            if e.kind == .Dir { pending.push(move path); continue }
+            if !std.text.lower(e.name).ends_with(".lnk") { continue }
+            if Com.load(slot(file, 5u64), file, wide(path).view_of(), 0u32) < 0i32 { continue }
+            let target: Vec<u16> = Vec.filled(1024u64, 0u16)
+            let arguments: Vec<u16> = Vec.filled(1024u64, 0u16)
+            let start: Vec<u16> = Vec.filled(1024u64, 0u16)
+            let _ = Com.link_path(slot(maker[0], 3u64), maker[0], mut target.view_of_mut(), 1024i32, 0u64, 0u32)
+            let _ = Com.link_text(slot(maker[0], 10u64), maker[0], mut arguments.view_of_mut(), 1024i32)
+            let _ = Com.link_text(slot(maker[0], 8u64), maker[0], mut start.view_of_mut(), 1024i32)
+            found.push(Shortcut { name: cut(e.name, 0u64, e.name.len() - 4u64), target: narrow(target.view_of()), arguments: narrow(arguments.view_of()), folder: narrow(start.view_of()) })
+        }
+    }
+    found
+}
+
+/// The icon Windows shows for an application.
+fn icon_of(w: IconWanted) -> Option<image.Image> needs { Win, Mem, Com, Ole } {
+    let item: [u64; 1] = [0u64]
+    let name = if w.aumid { "shell:AppsFolder\\${w.target}" } else { w.target.clone() }
+    if Ole.item(wide(name).view_of(), 0u64, guid(SHELL_ITEM), mut item) < 0i32 { return .None }
+    defer release(item[0])
+    let factory = as_interface(item[0], guid("bcc18b79-ba16-442f-80c4-8a59c30c463b"))
+    if factory == 0u64 { return .None }
+    defer release(factory)
+    let bitmap: [u64; 1] = [0u64]
+    if Com.picture(slot(factory, 3u64), factory, 32u64 | (32u64 << 32u32), 4u32, mut bitmap) < 0i32 { return .None }
+    let img = pixels_of(bitmap[0], 32u32, 32u32)
+    let _ = Win.delete_object(bitmap[0])
+    .Some(img)
+}
+
+/// The pixels of a bitmap of Windows, whose colours were already multiplied by their alpha.
+fn pixels_of(bitmap: u64, w: u32, h: u32) -> image.Image needs { Win } {
+    let n = w.to_u64() * h.to_u64()
+    let px: Vec<u32> = Vec.filled(n, 0u32)
+    let screen = Win.screen_dc(0u64)
+    let info = image_header(w.to_i32(), h.to_i32())
+    let _ = Win.bitmap_bits(screen, bitmap, 0u32, h, mut px.view_of_mut(), mut info, 0u32)
+    let _ = Win.release_dc(0u64, screen)
+    let solid = true
+    for p in px { if (p >> 24u32) != 0u32 { solid = false; break } }
+    let out: Vec<u8> = Vec.with_capacity(n * 4u64)
+    for p in px {
+        let a = if solid { 255u32 } else { p >> 24u32 }
+        for shift in [16u32, 8u32, 0u32] {
+            let c = (p >> shift) & 255u32
+            out.push(if a == 0u32 { 0u8 } else { std.num.min(c * 255u32 / a, 255u32).to_u8() })
+        }
+        out.push(a.to_u8())
+    }
+    image.Image { w, h, pixels: move out }
+}
+
+/// The name of the file that keeps an icon.
+fn icon_key(id: str, name: str) -> str { content_hash([id, "\0", name]) }
+
+pub fn serve_apps(k: Lanes, folder: str) needs { std.sys.Fs, Win, Mem, Com, Ole } {
+    let _ = Win.com_start(0u64, 2u32)
+    let waiting: Vec<AppJob> = []
+    loop {
+        let job: AppJob = try { if waiting.len() > 0u64 { waiting.remove(0u64)? } else { k.apps.recv()? } } catch { _ => break }
+        match move job {
+            .Discover => k.tell(.Apps(installed_apps()))
+            .Icons(first) => {
+                let wanted = move first
+                // Typing asks for icons on every key, so they are resolved in one batch.
+                loop { let more = k.apps.try_recv(); match move more { .Ok(.Icons(next)) => { for w in next { wanted.push(IconWanted { id: w.id.clone(), name: w.name.clone(), target: w.target.clone(), aumid: w.aumid }) } }, .Ok(other) => { waiting.push(move other); break }, .Err(_) => break } }
+                let done: Vec<str> = []
+                for w in wanted {
+                    if done.contains(w.id) { continue }
+                    done.push(w.id.clone())
+                    let file = "$folder\\${icon_key(w.id, w.name)}.png"
+                    if cached_icon(file) is .Some(p) { k.tell(.Icon(w.id.clone(), Picture { width: p.width, height: p.height, px: p.px.clone() })); continue }
+                    if icon_of(w) is .Some(img) {
+                        k.tell(.Icon(w.id.clone(), reduced(img, ICON_PIXELS, ICON_PIXELS)))
+                        try { std.sys.Fs.make_dir_all(folder)?; std.sys.Fs.write(file, image.png_encode(img)?)? } catch { _ => {} }
+                    }
+                }
+                k.tell(.IconsDone(move done))
+            }
+        }
+    }
+    Win.com_end()
+}
+
+fn cached_icon(file: str) -> Option<Picture> needs { std.sys.Fs } {
+    try {
+        if !std.sys.Fs.exists(file)? { return .None }
+        let bytes = std.sys.Fs.read(file)?
+        .Some(reduced(image.decode(bytes.view_of(), image_caps())?, ICON_PIXELS, ICON_PIXELS))
+    } catch { _ => { let _ = try std.sys.Fs.remove(file); .None } }
+}
+
+test "apps: a shortcut never lends its arguments to another program" {
+    let all: [Shortcut; 4] = [
+        Shortcut { name: "Chrome", target: "C:\\chrome.exe", arguments: "", folder: "C:\\" }
+        Shortcut { name: "Work", target: "C:\\chrome.exe", arguments: "--profile=1", folder: "C:\\" }
+        Shortcut { name: "Code", target: "C:\\code.exe", arguments: "", folder: "C:\\x" }
+        Shortcut { name: "Code", target: "C:\\code.exe", arguments: "", folder: "C:\\x" }
+    ]
+    assert shortcut_of(all, "c:\\CHROME.exe", true, "Work") is .Some(1u64)
+    assert shortcut_of(all, "C:\\chrome.exe", true, "Other") is .None
+    assert shortcut_of(all, "C:\\code.exe", true, "Editor") is .Some(2u64)
+    assert shortcut_of(all, "C:\\none.exe", true, "Code") is .None
+    assert shortcut_of(all, "some.id", false, "code") is .Some(2u64)
+}

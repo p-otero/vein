@@ -1,0 +1,994 @@
+/// Launcher state: what the window shows and how it follows keys, clicks and answers.
+///
+/// It touches neither Windows nor the disk. What has to happen outside goes to `asks`, in order.
+namespace vein
+
+pub const VERSION: str = "0.1.0"
+const CLIP_LIMIT: u64 = 500u64
+const ROOT_LIMIT: u64 = 100u64
+const ICON_PREFETCH: u64 = 32u64
+const PAGE_ROWS: u64 = 8u64
+const NAME_FROM_TEXT_CHARS: u64 = 40u64
+
+pub struct RootItem {
+    kind: RootKind
+    id: str
+    title: str
+    folder: str = ""
+    packaged: bool = false
+    alias: str = ""
+    uses: i64 = 0i64
+    used: i64 = 0i64
+}
+
+/// One row of a list with headings: a heading, or the entry in that position.
+@derive(Copy) pub enum ClipRow { Heading(Section), Entry(u64) }
+
+/// What the search field is being used for instead of searching.
+@derive(Eq) pub enum Editing {
+    None
+    Alias(RootKind, str)
+    ClipLabel(i64)
+    /// Name of the snippet that a clipboard entry becomes.
+    ClipSnippet(i64)
+    /// Name of a snippet, next to its text. Zero is a new one.
+    Snippet(i64)
+}
+
+/// Whose shortcut is being recorded.
+@derive(Eq) pub enum Recording { None, Launcher, Item(RootKind, str) }
+
+/// What only happens when it is asked for twice in a row.
+@derive(Copy, Eq) pub enum Confirming { None, ClearUnpinned, DeleteSnippet, DiscardDraft }
+
+pub enum SettingRow { Shortcut, SearchEngine, UpdateChecks, Version, IgnoredApp(str) }
+
+pub fn SettingRow.title(r: SettingRow) -> str {
+    match r {
+        .Shortcut => "Shortcut to Open Vein"
+        .SearchEngine => "Search the Web With"
+        .UpdateChecks => "Look for New Versions"
+        .Version => "Version"
+        .IgnoredApp(name) => name.clone()
+    }
+}
+
+@derive(Eq) pub enum Update { Unknown, Checking, Latest, Available(str), Failed(str) }
+
+@derive(Eq) pub enum FileSearch {
+    /// The view is closed and the index with it.
+    Closed
+    Running
+    /// `Enter` came before the results, so the first one opens when it arrives.
+    RunningToOpen
+    Done
+    Failed(str)
+}
+
+pub struct FileEntry { path: str, is_folder: bool, modified: i64 }
+
+/// Content of the preview pane for one clipboard entry.
+pub enum Preview { None, Text(str), Image(Picture), Failed(str) }
+
+/// What the launcher needs from outside.
+pub enum Ask {
+    Hide
+    Launch(str, bool)
+    OpenUrl(str)
+    OpenFile(str)
+    Reveal(str, bool)
+    Capture(CaptureKind)
+    Paste(i64)
+    CopyClip(i64)
+    CopyImageText(i64)
+    TogglePin(i64)
+    MovePin(i64, bool)
+    SetLabel(i64, str)
+    DeleteClip(i64)
+    ClearUnpinned
+    ClipToSnippet(i64, str)
+    CopyText(str)
+    PasteSnippet(i64)
+    CopySnippet(i64)
+    SaveSnippet(i64, str, str)
+    DeleteSnippet(i64)
+    CommandAlias(str, str)
+    AppAlias(str, str)
+    CommandUsed(str)
+    SetItemHotkey(RootKind, str, Hotkey)
+    ClearItemHotkey(RootKind, str)
+    SetLauncherHotkey(Hotkey)
+    SaveSetting(str, str)
+    Ignore(str, bool)
+    SearchFiles(str)
+    ReleaseFiles
+    CheckUpdate
+    Icons(Vec<str>)
+    LoadPreview(i64)
+}
+
+pub struct Launcher {
+    input: Field = Field {}
+    draft: Field = Field { lines: true }
+    /// Whether the keys go to the text of the snippet and not to its name.
+    in_draft: bool = false
+    nav: Nav = Nav {}
+    status: str = "Ready"
+    all_clips: Vec<Clip>
+    clip_hays: Vec<str> = []
+    /// Entries shown, as positions in `all_clips`.
+    clips: Vec<u64> = []
+    clip_rows: Vec<ClipRow> = []
+    filter: u64 = 0u64
+    apps: Vec<App>
+    commands: Vec<CommandState>
+    root_all: Vec<RootItem> = []
+    root_hays: Vec<str> = []
+    root: Vec<RootItem> = []
+    files: Vec<FileEntry> = []
+    file_search: FileSearch = .Closed
+    snippets: Vec<Snippet>
+    shown_snippets: Vec<u64> = []
+    settings: Settings
+    setting_rows: Vec<SettingRow> = []
+    update: Update = .Unknown
+    next_check: i64 = 0i64
+    indexing: bool
+    icons: Icons = Icons {}
+    recording: Recording = .None
+    editing: Editing = .None
+    confirming: Confirming = .None
+    time: Moment
+    preview: Preview = .None
+    /// The entry whose whole content was asked for, or zero.
+    wanted: i64 = 0i64
+    /// The window to paste into, or zero.
+    previous: u64 = 0u64
+    asks: Vec<Ask> = []
+    finder: Finder = Finder {}
+    /// How far each list is scrolled. Views reset it when what they show changes.
+    scroll: f32 = 0.0
+    /// Whether what the list shows comes from a new search.
+    searched: bool = false
+    preview_scroll: f32 = 0.0
+    reveal: bool = true
+}
+
+/// Icons of applications, the last ones used.
+pub struct Icons { ids: Vec<str> = [], pictures: Vec<Picture> = [], pending: Set<str> = Set.new() }
+
+const ICONS_KEPT: u64 = 48u64
+
+pub fn Icons.position(c: Icons, id: str) -> Option<u64> {
+    for i in 0u64..c.ids.len() { if c.ids[i] == id { return .Some(i) } }
+    .None
+}
+
+/// Mark an icon as recently used. Returns whether it is there.
+fn Icons.touch(mut c: Icons, id: str) -> bool {
+    let .Some(i) = c.position(id) else { return false }
+    if i + 1u64 == c.ids.len() { return true }
+    try {
+        let name = c.ids.remove(i)?
+        let picture = c.pictures.remove(i)?
+        c.ids.push(move name)
+        c.pictures.push(move picture)
+    } catch { _ => return false }
+    true
+}
+
+pub fn Icons.add(mut c: Icons, id: str, move picture: Picture) {
+    let _ = c.pending.remove(id)
+    if c.touch(id) { return }
+    c.ids.push(id.clone())
+    c.pictures.push(move picture)
+    if c.ids.len() > ICONS_KEPT { let _ = try c.ids.remove(0u64); let _ = try c.pictures.remove(0u64) }
+}
+
+pub fn Launcher.start(mut l: Launcher) {
+    l.index_clips()
+    l.index_root()
+    l.refresh()
+}
+
+fn Launcher.ask(mut l: Launcher, move a: Ask) { l.asks.push(move a) }
+
+pub fn Launcher.say(mut l: Launcher, text: str) { l.status = text.clone() }
+
+/// Whether a snippet is being written, which must survive hiding the launcher.
+pub fn Launcher.drafting(l: Launcher) -> bool { l.editing is .Snippet(_) }
+
+// ---- Opening and closing ----
+
+pub fn Launcher.show_root(mut l: Launcher, previous: u64) {
+    if !l.drafting() {
+        if l.nav.view != .Root { l.say("Ready") }
+        l.nav.show_root()
+        l.nav.set_text("")
+    }
+    l.show(previous)
+}
+
+pub fn Launcher.show_view(mut l: Launcher, view: View, previous: u64) {
+    if !l.drafting() { l.open_view(view, .Hotkey) }
+    l.show(previous)
+}
+
+/// Go to the view of a command, which gives the footer its name.
+fn Launcher.open_view(mut l: Launcher, view: View, origin: Origin) {
+    l.nav.open(view, origin)
+    l.filter = 0u64
+    l.scroll = 0.0
+    l.searched = false
+    l.status = "Ready"
+    for c in commands() { if c.target is .View(v) && v == view { l.status = c.name.clone() } }
+}
+
+fn Launcher.show(mut l: Launcher, previous: u64) {
+    if previous != 0u64 { l.previous = previous }
+    l.recording = .None
+    if !l.drafting() {
+        l.editing = .None
+        l.sync_input()
+        l.refresh()
+    }
+    l.check_update_when_due()
+}
+
+/// The window is closed by the runtime, which frees its memory. This forgets what it showed.
+pub fn Launcher.hide(mut l: Launcher) {
+    l.recording = .None
+    if !l.drafting() { l.editing = .None }
+    l.confirming = .None
+    l.release_preview()
+    l.release_files()
+    l.ask(.Hide)
+}
+
+pub fn Launcher.release_preview(mut l: Launcher) { l.preview = .None; l.wanted = 0i64 }
+
+fn Launcher.release_files(mut l: Launcher) {
+    if l.file_search is .Closed { return }
+    l.files = []
+    l.file_search = .Closed
+    l.ask(.ReleaseFiles)
+}
+
+fn Launcher.sync_input(mut l: Launcher) {
+    let text = l.nav.text().to_owned()
+    l.input = Field.of(text, false)
+    l.in_draft = false
+}
+
+fn Launcher.go_to(mut l: Launcher, view: View) {
+    l.open_view(view, .Root)
+    l.release_preview()
+    l.sync_input()
+    l.refresh()
+}
+
+// ---- Lists ----
+
+pub fn Launcher.refresh(mut l: Launcher) {
+    if l.nav.view != .Files { l.release_files() }
+    l.reveal = true
+    match l.nav.view {
+        .Root => l.collect_root()
+        .Clipboard => l.collect_clips()
+        .Files => { l.file_search = .Running; l.ask(.SearchFiles(l.nav.text().to_owned())) }
+        .Settings => l.collect_settings()
+        .Snippets => l.collect_snippets()
+    }
+}
+
+fn Launcher.rank(mut l: Launcher, hays: [str], limit: u64) -> Vec<u64> {
+    let query = l.nav.text().trim()
+    l.finder.rank(query, hays, limit)
+}
+
+fn Launcher.index_clips(mut l: Launcher) {
+    let hays: Vec<str> = Vec.with_capacity(l.all_clips.len())
+    for c in l.all_clips { hays.push(c.haystack()) }
+    l.clip_hays = move hays
+}
+
+pub fn Launcher.set_clips(mut l: Launcher, move clips: Vec<Clip>) {
+    let selected = l.selected_clip_id()
+    l.all_clips = move clips
+    l.index_clips()
+    l.collect_clips()
+    if selected == 0i64 || l.nav.view != .Clipboard { return }
+    for i in 0u64..l.clips.len() {
+        if l.all_clips[l.clips[i]].id == selected { l.nav.selected = i; l.reveal = true; l.want_preview(); break }
+    }
+}
+
+fn Launcher.collect_clips(mut l: Launcher) {
+    let searching = l.nav.text().trim_view().len() > 0u64 && l.nav.view == .Clipboard
+    let order: Vec<u64> = []
+    if searching {
+        let hays = std.mem.take(mut l.clip_hays)
+        let ranked = l.rank(hays.view_of(), 0u64)
+        l.clip_hays = move hays
+        // A pinned entry goes two places up, and before an equal one that is not pinned.
+        let keys: Vec<(u64, u64)> = []
+        let place: u64 = 0u64
+        for i in ranked {
+            let pinned = l.all_clips[i].pinned
+            if filter_accepts(l.filter, l.all_clips[i].kind) {
+                let moved_up = if pinned { std.num.max(place, 2u64) - 2u64 } else { place }
+                keys.push((moved_up * 2u64 + if pinned { 0u64 } else { 1u64 }, i))
+            }
+            place += 1u64
+        }
+        keys.sort_by_key(|k| k.0)
+        for k in keys { if order.len() < CLIP_LIMIT { order.push(k.1) } }
+    } else {
+        // The store gives them in order: pinned first, then the last used.
+        for i in 0u64..l.all_clips.len() {
+            if order.len() < CLIP_LIMIT && filter_accepts(l.filter, l.all_clips[i].kind) { order.push(i) }
+        }
+    }
+    l.clips = move order
+    l.clip_rows.clear()
+    let section: Section = .None
+    let today = l.time.today()
+    for i in 0u64..l.clips.len() {
+        let c: view Clip = l.all_clips[l.clips[i]]
+        let s = section_of(c.pinned, c.used, today)
+        // Search results are ranked by match, so headings only make sense without a query.
+        if !searching && s != section { section = s; l.clip_rows.push(.Heading(s)) }
+        l.clip_rows.push(.Entry(i))
+    }
+    if l.nav.view == .Clipboard { l.nav.clamp(l.clips.len()); l.want_preview() }
+}
+
+fn Launcher.index_root(mut l: Launcher) {
+    let items: Vec<RootItem> = []
+    let hays: Vec<str> = []
+    let defs = commands()
+    for i in 0u64..defs.len() {
+        let extra = if defs[i].id == .CaptureText { " capture OCR" } else if defs[i].target is .Capture(_) { " capture" } else { "" }
+        hays.push("${defs[i].name} Vein command$extra ${l.commands[i].alias}")
+        items.push(RootItem { kind: .Command, id: defs[i].key.clone(), title: defs[i].name.clone(), alias: l.commands[i].alias.clone(), uses: l.commands[i].uses, used: l.commands[i].used })
+    }
+    for a in l.apps {
+        hays.push("${a.name} application${if a.packaged { " store packaged" } else { "" }} ${a.alias}")
+        items.push(RootItem { kind: .Application, id: a.id.clone(), title: a.name.clone(), folder: a.subtitle.clone(), packaged: a.packaged, alias: a.alias.clone(), uses: a.uses, used: a.used })
+    }
+    l.root_all = move items
+    l.root_hays = move hays
+}
+
+pub fn Launcher.set_apps(mut l: Launcher, move apps: Vec<App>) {
+    if l.indexing { l.indexing = false; l.status = "${apps.len()} applications indexed" }
+    l.apps = move apps
+    l.index_root()
+    if l.nav.view == .Root { l.collect_root() }
+}
+
+pub fn Launcher.set_command(mut l: Launcher, i: u64, move state: CommandState) {
+    l.commands[i] = move state
+    l.index_root()
+    if l.nav.view == .Root { l.collect_root() }
+}
+
+fn RootItem.frecency(r: RootItem) -> i64 {
+    if r.used <= 0i64 { return 0i64 }
+    r.used + std.num.clamp(r.uses, 0i64, 60i64) * DAY
+}
+
+fn RootItem.again(r: RootItem) -> RootItem {
+    RootItem { kind: r.kind, id: r.id.clone(), title: r.title.clone(), folder: r.folder.clone(), packaged: r.packaged, alias: r.alias.clone(), uses: r.uses, used: r.used }
+}
+
+/// What orders Root Search, from what matters most to what matters least.
+@derive(Eq, Ord) struct RootKey { a: i64, b: i64, place: u64, title: str, at: u64 }
+
+fn Launcher.collect_root(mut l: Launcher) {
+    let query = l.nav.text().trim()
+    let keys: Vec<RootKey> = []
+    if query.len() == 0u64 {
+        for i in 0u64..l.root_all.len() {
+            let r: view RootItem = l.root_all[i]
+            keys.push(RootKey { a: 0i64 - r.frecency(), b: if r.kind == .Command { 0i64 } else { 1i64 }, place: 0u64, title: r.title.clone(), at: i })
+        }
+    } else {
+        let hays = std.mem.take(mut l.root_hays)
+        let ranked = l.rank(hays.view_of(), ROOT_LIMIT)
+        l.root_hays = move hays
+        let lower = std.text.lower(query)
+        for place in 0u64..ranked.len() {
+            let r: view RootItem = l.root_all[ranked[place]]
+            let less: i64 = 0i64
+            if r.alias.len() > 0u64 && std.text.lower(r.alias) == lower { less += 1000000i64 }
+            if std.text.lower(r.title).starts_with(lower) { less += 2i64 }
+            if r.used > 0i64 { less += std.num.min(r.uses / 4i64, 2i64) }
+            keys.push(RootKey { a: std.num.max(place.to_i64() - less, 0i64), b: 0i64 - r.frecency(), place, title: "", at: ranked[place] })
+        }
+    }
+    keys.sort()
+    let found: Vec<RootItem> = []
+    for k in keys { if found.len() < ROOT_LIMIT { found.push(l.root_all[k.at].again()) } }
+    // The web comes after every application and command. `Up` goes straight to it.
+    for page in web_pages(query, l.settings.engine) { found.push(RootItem { kind: .WebPage, id: page.url.clone(), title: page.title.clone() }) }
+    l.root = move found
+    l.nav.clamp(l.root.len())
+    l.want_icons()
+}
+
+/// Ask for the icons of the first rows and of those around the selection.
+fn Launcher.want_icons(mut l: Launcher) {
+    let at = l.nav.selected
+    let missing: Vec<str> = []
+    for i in 0u64..l.root.len() {
+        if i >= ICON_PREFETCH && !(i + PAGE_ROWS >= at && i < at + PAGE_ROWS) { continue }
+        if l.root[i].kind != .Application { continue }
+        let id = l.root[i].id.clone()
+        if l.icons.touch(id) || l.icons.pending.contains(id) { continue }
+        let _ = l.icons.pending.insert(id.clone())
+        missing.push(move id)
+    }
+    if missing.len() > 0u64 { l.ask(.Icons(move missing)) }
+}
+
+/// Ask for the whole content of the selected entry when the list does not hold it.
+fn Launcher.want_preview(mut l: Launcher) {
+    let id: i64 = 0i64
+    if l.selected_clip() is .Some(i) {
+        let c: view Clip = l.all_clips[i]
+        if c.kind == .Image || c.chars > LIST_CHARS.to_i64() { id = c.id }
+    }
+    if id == l.wanted { return }
+    l.preview = .None
+    l.wanted = id
+    if id != 0i64 { l.ask(.LoadPreview(id)) }
+}
+
+/// Answers for entries the selection already left are dropped.
+pub fn Launcher.set_preview(mut l: Launcher, id: i64, move p: Preview) { if l.wanted == id { l.preview = move p } }
+
+pub fn Launcher.set_files(mut l: Launcher, query: str, move files: Vec<FileEntry>, error: str) {
+    let open = l.file_search is .RunningToOpen
+    if !open && !(l.file_search is .Running) { return }
+    if query != l.nav.text() { return }
+    l.files = move files
+    l.scroll = 0.0
+    l.searched = query.len() > 0u64
+    if error.len() > 0u64 { l.file_search = .Failed(error.clone()); return }
+    l.file_search = .Done
+    l.nav.clamp(l.files.len())
+    if open { l.run_file(.Open) }
+}
+
+fn Launcher.collect_settings(mut l: Launcher) {
+    let query = std.text.lower(l.nav.text().trim())
+    let rows: Vec<SettingRow> = [.Shortcut, .SearchEngine, .UpdateChecks, .Version]
+    for app in l.settings.ignored { rows.push(.IgnoredApp(app.clone())) }
+    let kept: Vec<SettingRow> = []
+    for row in rows { if std.text.lower(row.title()).contains(query) { kept.push(match row { .Shortcut => .Shortcut, .SearchEngine => .SearchEngine, .UpdateChecks => .UpdateChecks, .Version => .Version, .IgnoredApp(n) => .IgnoredApp(n.clone()) }) } }
+    l.setting_rows = move kept
+    l.nav.clamp(l.setting_rows.len())
+}
+
+pub fn Launcher.set_ignored(mut l: Launcher, move apps: Vec<str>) {
+    l.settings.ignored = move apps
+    if l.nav.view == .Settings { l.collect_settings() }
+}
+
+/// A match in the name always goes before one in the text.
+fn Launcher.collect_snippets(mut l: Launcher) {
+    let found: Vec<u64> = []
+    if l.nav.text().trim_view().len() == 0u64 || l.nav.view != .Snippets {
+        for i in 0u64..l.snippets.len() { found.push(i) }
+    } else {
+        let names: Vec<str> = []
+        let texts: Vec<str> = []
+        for s in l.snippets {
+            names.push(s.name.clone())
+            texts.push(s.text.clone())
+        }
+        for i in l.rank(names.view_of(), 0u64) { found.push(i) }
+        for i in l.rank(texts.view_of(), 0u64) { if !found.contains(i) { found.push(i) } }
+    }
+    l.shown_snippets = move found
+    if l.nav.view == .Snippets { l.nav.clamp(l.shown_snippets.len()) }
+}
+
+pub fn Launcher.set_snippets(mut l: Launcher, move snippets: Vec<Snippet>) {
+    let selected: i64 = if l.selected_snippet() is .Some(i) { l.snippets[i].id } else { 0i64 }
+    l.snippets = move snippets
+    if l.nav.view != .Snippets || l.drafting() { return }
+    l.collect_snippets()
+    for i in 0u64..l.shown_snippets.len() { if l.snippets[l.shown_snippets[i]].id == selected { l.nav.selected = i; l.reveal = true } }
+}
+
+// ---- What is selected ----
+
+pub fn Launcher.count(l: Launcher) -> u64 {
+    match l.nav.view {
+        .Root => l.root.len()
+        .Clipboard => l.clips.len()
+        .Files => l.files.len()
+        .Settings => l.setting_rows.len()
+        .Snippets => l.shown_snippets.len()
+    }
+}
+
+/// Position of the selected entry in `all_clips`.
+pub fn Launcher.selected_clip(l: Launcher) -> Option<u64> {
+    if l.nav.view == .Clipboard && l.nav.selected < l.clips.len() { .Some(l.clips[l.nav.selected]) } else { .None }
+}
+
+fn Launcher.selected_clip_id(l: Launcher) -> i64 { if l.selected_clip() is .Some(i) { l.all_clips[i].id } else { 0i64 } }
+
+pub fn Launcher.selected_snippet(l: Launcher) -> Option<u64> {
+    if l.nav.view == .Snippets && l.nav.selected < l.shown_snippets.len() { .Some(l.shown_snippets[l.nav.selected]) } else { .None }
+}
+
+pub fn Launcher.app_at(l: Launcher, id: str) -> Option<u64> {
+    for i in 0u64..l.apps.len() { if l.apps[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn command_at(key: str) -> u64 {
+    let defs = commands()
+    for i in 0u64..defs.len() { if defs[i].key == key { return i } }
+    0u64
+}
+
+pub fn Launcher.hotkey_label(l: Launcher, kind: RootKind, id: str) -> str {
+    match kind {
+        .Command => l.commands[command_at(id)].hotkey.display.clone()
+        .Application => if l.app_at(id) is .Some(i) { l.apps[i].hotkey.display.clone() } else { "" }
+        .WebPage => ""
+    }
+}
+
+pub fn Launcher.actions_of_root(l: Launcher) -> Vec<RootAction> {
+    if l.nav.view != .Root || l.nav.selected >= l.root.len() { return [] }
+    let r: view RootItem = l.root[l.nav.selected]
+    let admin = if r.kind == .Application && l.app_at(r.id) is .Some(i) { l.apps[i].supports_admin() } else { false }
+    root_actions(r.kind, r.alias.len() > 0u64, l.hotkey_label(r.kind, r.id).len() > 0u64, admin)
+}
+
+pub fn Launcher.actions_of_clip(l: Launcher) -> Vec<ClipAction> {
+    let .Some(i) = l.selected_clip() else { return [] }
+    let c: view Clip = l.all_clips[i]
+    let has_text = if c.image_text is .Some(found) { found.len() > 0u64 } else { false }
+    clip_actions(c.pinned, c.kind == .Image, has_text, c.source.len() > 0u64)
+}
+
+pub fn Launcher.actions_of_setting(l: Launcher) -> Vec<SettingAction> {
+    if l.nav.view != .Settings || l.nav.selected >= l.setting_rows.len() { return [] }
+    match l.setting_rows[l.nav.selected] {
+        .Shortcut => if l.settings.launcher.canonical != "alt+Space" { [.ChangeShortcut, .ResetShortcut] } else { [.ChangeShortcut] }
+        .SearchEngine => {
+            let others: Vec<SettingAction> = []
+            for i in 0u64..4u64 { if i != l.settings.engine { others.push(.SearchWith(i)) } }
+            others
+        }
+        .UpdateChecks => if l.settings.check_updates { [.TurnUpdatesOff] } else { [.TurnUpdatesOn] }
+        .Version => if l.update is .Available(_) { [.OpenDownload, .CheckNow] } else { [.CheckNow] }
+        .IgnoredApp(_) => [.RecordAgain]
+    }
+}
+
+fn Launcher.action_count(l: Launcher) -> u64 {
+    match l.nav.view {
+        .Root => l.actions_of_root().len()
+        .Clipboard => l.actions_of_clip().len()
+        .Files => if l.nav.selected < l.files.len() { 3u64 } else { 0u64 }
+        .Settings => l.actions_of_setting().len()
+        .Snippets => if l.selected_snippet() is .Some(_) { 5u64 } else { 0u64 }
+    }
+}
+
+// ---- Moving and running ----
+
+fn Launcher.follow(mut l: Launcher, effect: Effect) -> bool {
+    match effect {
+        .None => return false
+        .ClearQuery | .ViewChanged => {
+            if effect == .ViewChanged { l.say("Ready") }
+            l.release_preview()
+            l.sync_input()
+            l.scroll = 0.0
+            l.searched = effect == .ClearQuery && (l.nav.view == .Root || l.nav.view == .Files)
+            l.refresh()
+        }
+        .Hide => l.hide()
+        .Primary => l.execute()
+        .Action => l.execute_action(l.nav.action)
+    }
+    true
+}
+
+/// The search field changed.
+pub fn Launcher.on_query(mut l: Launcher) {
+    if !(l.editing is .None) { return }
+    l.confirming = .None
+    l.nav.set_text(l.input.text.clone())
+    l.scroll = 0.0
+    l.searched = l.nav.view == .Root || l.nav.view == .Files
+    l.refresh()
+}
+
+pub fn Launcher.set_filter(mut l: Launcher, filter: u64) {
+    l.filter = filter
+    l.nav.close_actions()
+    l.nav.selected = 0u64
+    l.scroll = 0.0
+    l.collect_clips()
+}
+
+/// Select a row without running it.
+pub fn Launcher.choose(mut l: Launcher, i: u64) { l.nav.close_actions(); if i < l.count() { l.nav.selected = i; l.moved() } }
+
+/// A click selects a row; clicking the selected row runs it.
+pub fn Launcher.click(mut l: Launcher, i: u64) {
+    l.nav.close_actions()
+    if i == l.nav.selected { let _ = l.follow(l.nav.execute(l.count(), l.action_count())); return }
+    if i < l.count() { l.nav.selected = i; l.moved() }
+}
+
+/// Load what the newly selected row and its neighbours show.
+fn Launcher.moved(mut l: Launcher) {
+    l.reveal = true
+    l.preview_scroll = 0.0
+    match l.nav.view { .Root => l.want_icons(), .Clipboard => l.want_preview(), _ => {} }
+}
+
+fn Launcher.step(mut l: Launcher, forward: bool) {
+    l.confirming = .None
+    let before = l.nav.selected
+    l.nav.step(forward, l.count(), l.action_count())
+    if l.nav.selected != before { l.moved() }
+}
+
+fn Launcher.page(mut l: Launcher, down: bool) {
+    l.nav.close_actions()
+    let at = l.nav.selected
+    l.nav.selected = if down { at + PAGE_ROWS } else { std.num.max(at, PAGE_ROWS) - PAGE_ROWS }
+    l.nav.clamp(l.count())
+    if l.nav.selected != at { l.moved() }
+}
+
+pub fn Launcher.toggle_actions(mut l: Launcher) {
+    if !(l.recording is .None) || !(l.editing is .None) { return }
+    l.confirming = .None
+    if l.nav.mode == .Actions { l.nav.close_actions() } else { l.nav.open_actions(l.count(), l.action_count()) }
+}
+
+fn Launcher.execute(mut l: Launcher) {
+    match l.nav.view {
+        .Root => l.open_root()
+        .Clipboard => l.run_clip(.Paste)
+        // The list may still belong to the previous query: opening what it shows would open the
+        // wrong file.
+        .Files => if l.file_search is .Running { l.file_search = .RunningToOpen } else if !(l.file_search is .RunningToOpen) { l.run_file(.Open) }
+        .Settings => l.run_setting(0u64)
+        .Snippets => l.run_snippet(.Paste)
+    }
+}
+
+pub fn Launcher.execute_action(mut l: Launcher, i: u64) {
+    match l.nav.view {
+        .Root => { let a = l.actions_of_root(); if i < a.len() { l.run_root(a[i]) } }
+        .Clipboard => { let a = l.actions_of_clip(); if i < a.len() { l.run_clip(a[i]) } }
+        .Files => { let a = file_actions(); if i < a.len() { l.run_file(a[i]) } }
+        .Settings => l.run_setting(i)
+        .Snippets => { let a = snippet_actions(); if i < a.len() { l.run_snippet(a[i]) } }
+    }
+}
+
+fn Launcher.open_root(mut l: Launcher) {
+    if l.nav.selected >= l.root.len() { return }
+    let kind = l.root[l.nav.selected].kind
+    let id = l.root[l.nav.selected].id.clone()
+    match kind {
+        .Application => l.ask(.Launch(move id, false))
+        .WebPage => l.ask(.OpenUrl(move id))
+        .Command => {
+            let target = commands()[command_at(id)].target
+            l.ask(.CommandUsed(move id))
+            match target { .View(v) => l.go_to(v), .Capture(k) => { l.hide(); l.ask(.Capture(k)) } }
+        }
+    }
+}
+
+fn Launcher.run_root(mut l: Launcher, a: RootAction) {
+    if l.nav.selected >= l.root.len() { return }
+    let kind = l.root[l.nav.selected].kind
+    let id = l.root[l.nav.selected].id.clone()
+    let alias = l.root[l.nav.selected].alias.clone()
+    l.nav.close_actions()
+    match a {
+        .Open => l.open_root()
+        .RunAsAdministrator => l.ask(.Launch(move id, true))
+        .ShowInExplorer => if l.app_at(id) is .Some(i) { l.ask(.Reveal(l.apps[i].path.clone(), false)) }
+        .SetHotkey => l.record(.Item(kind, move id))
+        .ClearHotkey => l.ask(.ClearItemHotkey(kind, move id))
+        .SetAlias => l.edit(.Alias(kind, move id), alias)
+        .ClearAlias => l.save_alias(kind, id, "")
+    }
+}
+
+/// Run an application action from its shortcut when the selected item offers it.
+fn Launcher.root_shortcut(mut l: Launcher, wanted: RootAction) { if l.actions_of_root().contains(wanted) { l.run_root(wanted) } }
+
+pub fn Launcher.run_clip(mut l: Launcher, a: ClipAction) {
+    let .Some(i) = l.selected_clip() else { return }
+    if a == .ClearUnpinned && l.confirming != .ClearUnpinned {
+        l.confirming = .ClearUnpinned
+        l.say("Press Enter again to delete everything that is not pinned")
+        return
+    }
+    l.confirming = .None
+    l.nav.close_actions()
+    let id = l.all_clips[i].id
+    let pinned = l.all_clips[i].pinned
+    let image = l.all_clips[i].kind == .Image
+    let label = l.all_clips[i].label.clone()
+    match a {
+        .Paste => {
+            if l.previous == 0u64 { l.ask(.CopyClip(id)); l.say("Copied · there is no previous application to paste into"); return }
+            l.hide()
+            l.ask(.Paste(id))
+            l.say("Ready")
+        }
+        .Copy => l.ask(.CopyClip(id))
+        .CopyImageText => {
+            if !image { return }
+            if l.all_clips[i].image_text is .Some(found) { if found.len() == 0u64 { l.say("There is no text in this image") } else { l.ask(.CopyImageText(id)) } }
+            else { l.say("The text of this image has not been read yet") }
+        }
+        .TogglePin => { l.ask(.TogglePin(id)); l.say(if pinned { "Unpinned" } else { "Pinned" }) }
+        .SetLabel => l.edit(.ClipLabel(id), label)
+        .MovePinUp | .MovePinDown => if pinned { l.ask(.MovePin(id, a == .MovePinUp)) }
+        .SaveAsSnippet => if !image { l.edit(.ClipSnippet(id), label); l.say("Name of the snippet · Enter saves · Esc cancels") }
+        .Delete => { l.ask(.DeleteClip(id)); l.say("Deleted") }
+        .IgnoreSource => { let app = l.all_clips[i].source.clone(); if app.len() > 0u64 { l.ignore(app, true) } }
+        .ClearUnpinned => l.ask(.ClearUnpinned)
+    }
+}
+
+fn Launcher.run_file(mut l: Launcher, a: FileAction) {
+    if l.nav.view != .Files || l.nav.selected >= l.files.len() { return }
+    let path = l.files[l.nav.selected].path.clone()
+    l.nav.close_actions()
+    match a { .Open => l.ask(.OpenFile(move path)), .ShowInExplorer => l.ask(.Reveal(move path, true)), .CopyPath => l.ask(.CopyText(move path)) }
+}
+
+fn Launcher.run_setting(mut l: Launcher, i: u64) {
+    let actions = l.actions_of_setting()
+    if i >= actions.len() { return }
+    l.nav.close_actions()
+    match actions[i] {
+        .ChangeShortcut => l.record(.Launcher)
+        .ResetShortcut => l.ask(.SetLauncherHotkey(Settings {}.launcher))
+        .SearchWith(engine) => { l.settings.engine = engine; l.ask(.SaveSetting("search-engine", ENGINES[engine])) }
+        .TurnUpdatesOn => { l.save_checks(true); l.check_update() }
+        .TurnUpdatesOff => { l.update = .Unknown; l.save_checks(false) }
+        .CheckNow => l.check_update()
+        .OpenDownload => l.open_download()
+        .RecordAgain => { let app = l.setting_rows[l.nav.selected].title(); l.ignore(app, false) }
+    }
+}
+
+fn Launcher.save_checks(mut l: Launcher, on: bool) { l.settings.check_updates = on; l.ask(.SaveSetting("check-updates", if on { "1" } else { "0" })) }
+
+fn Launcher.ignore(mut l: Launcher, app: str, ignored: bool) {
+    l.ask(.Ignore(app.clone(), ignored))
+    l.status = if ignored { "Not recording $app from now on · Ctrl+, undoes it" } else { "Recording $app again" }
+}
+
+pub fn Launcher.open_download(mut l: Launcher) { if l.update is .Available(v) { let url = "https://github.com/p-otero/vein/releases/tag/v$v"; l.ask(.OpenUrl(move url)) } }
+
+fn Launcher.check_update(mut l: Launcher) {
+    l.update = .Checking
+    // An answer sets this again. Without one, as with no network, do not insist.
+    l.next_check = l.time.now + HOUR
+    l.ask(.CheckUpdate)
+}
+
+/// Look for a new version, at most once a day and only while the user wants it.
+pub fn Launcher.check_update_when_due(mut l: Launcher) {
+    if l.settings.check_updates && !(l.update is .Checking) && !(l.update is .Available(_)) && l.time.now >= l.next_check { l.check_update() }
+}
+
+pub fn Launcher.set_update(mut l: Launcher, version: str, error: str) {
+    // Turned off while the answer was on its way.
+    if !(l.update is .Checking) { return }
+    if error.len() > 0u64 { l.update = .Failed(error.clone()); return }
+    l.next_check = l.time.now + DAY
+    l.update = if is_newer(version, VERSION) { .Available(version.clone()) } else { .Latest }
+}
+
+pub fn Launcher.run_snippet(mut l: Launcher, a: SnippetAction) {
+    if a == .New { l.write_snippet(0i64, "", ""); return }
+    let .Some(i) = l.selected_snippet() else { return }
+    let id = l.snippets[i].id
+    let name = l.snippets[i].name.clone()
+    if a == .Delete && l.confirming != .DeleteSnippet {
+        l.confirming = .DeleteSnippet
+        l.status = "Press it again to delete $name"
+        return
+    }
+    l.confirming = .None
+    l.nav.close_actions()
+    match a {
+        .Paste => {
+            if l.previous == 0u64 { l.ask(.CopySnippet(id)); return }
+            l.hide()
+            l.ask(.PasteSnippet(id))
+            l.say("Ready")
+        }
+        .Copy => l.ask(.CopySnippet(id))
+        .Edit => { let text = l.snippets[i].text.clone(); l.write_snippet(id, name, text) }
+        .Delete => { l.ask(.DeleteSnippet(id)); l.say("Deleted") }
+        .New => {}
+    }
+}
+
+// ---- Writing in the search field ----
+
+fn Launcher.edit(mut l: Launcher, move editing: Editing, value: str) {
+    l.editing = move editing
+    l.input = Field.of(value, false)
+    l.in_draft = false
+    l.say("Enter saves · empty removes it · Esc cancels")
+}
+
+fn Launcher.commit_edit(mut l: Launcher) {
+    let value = l.input.text.trim()
+    let editing: Editing = .None
+    std.mem.swap(mut editing, mut l.editing)
+    match move editing {
+        .Alias(kind, id) => l.save_alias(kind, id, value)
+        .ClipLabel(id) => {
+            l.status = if value.len() == 0u64 { "Label removed" } else { "Label · $value" }
+            l.ask(.SetLabel(id, move value))
+        }
+        .ClipSnippet(id) => if value.len() == 0u64 { l.say("A snippet needs a name") } else { l.ask(.ClipToSnippet(id, move value)) }
+        // The editor has its own keys, and saves with them.
+        .Snippet(_) | .None => {}
+    }
+    l.sync_input()
+}
+
+fn Launcher.save_alias(mut l: Launcher, kind: RootKind, id: str, alias: str) {
+    l.status = if alias.len() == 0u64 { "Alias cleared" } else { "Alias · $alias" }
+    if kind == .Command { l.ask(.CommandAlias(id.clone(), alias.clone())) } else { l.ask(.AppAlias(id.clone(), alias.clone())) }
+}
+
+fn Launcher.record(mut l: Launcher, move owner: Recording) {
+    l.recording = move owner
+    l.say("Press the new global shortcut · Esc cancels")
+}
+
+/// Open the editor, with a snippet to change or empty for a new one.
+fn Launcher.write_snippet(mut l: Launcher, id: i64, name: str, text: str) {
+    l.nav.close_actions()
+    l.confirming = .None
+    l.edit(.Snippet(id), name)
+    l.draft = Field.of(text, true)
+    l.scroll = 0.0
+    l.say("Tab moves between the name and the text")
+}
+
+pub fn Launcher.save_draft(mut l: Launcher) {
+    let .Snippet(id) = l.editing else { return }
+    let text = l.draft.text.clone()
+    if text.trim_view().len() == 0u64 { l.say("Write the text of the snippet first"); l.in_draft = true; return }
+    let name = l.input.text.trim()
+    if name.len() == 0u64 { name = first_chars(one_line(text), NAME_FROM_TEXT_CHARS) }
+    l.ask(.SaveSnippet(id, move name, move text))
+    l.close_editor()
+}
+
+/// `Escape` in the editor. What was written is only thrown away on purpose.
+fn Launcher.cancel_draft(mut l: Launcher) {
+    let .Snippet(id) = l.editing else { return }
+    let name: str = ""
+    let text: str = ""
+    for s in l.snippets { if s.id == id { name = s.name.clone(); text = s.text.clone() } }
+    if (l.input.text != name || l.draft.text != text) && l.confirming != .DiscardDraft {
+        l.confirming = .DiscardDraft
+        l.say("Press Esc again to discard the changes")
+        return
+    }
+    l.say("Editing cancelled")
+    l.close_editor()
+}
+
+fn Launcher.close_editor(mut l: Launcher) {
+    l.editing = .None
+    l.confirming = .None
+    l.draft = Field { lines: true }
+    l.sync_input()
+    l.scroll = 0.0
+    l.collect_snippets()
+}
+
+// ---- Keys ----
+
+@derive(Copy) pub struct Key { vk: u32, ctrl: bool, alt: bool, shift: bool, win: bool, repeat: bool }
+
+/// Keys that work anywhere in the window. Returns whether the key was used; else it is for the field.
+pub fn Launcher.on_key(mut l: Launcher, k: Key, hotkey: Option<Hotkey>) -> bool {
+    if k.vk == VK_ESCAPE { l.cancel(); return true }
+    if !(l.recording is .None) {
+        if hotkey is .Some(h) {
+            let chosen = Hotkey { canonical: h.canonical.clone(), display: h.display.clone() }
+            match l.recording {
+                .Launcher => l.asks.push(.SetLauncherHotkey(move chosen))
+                .Item(kind, id) => l.asks.push(.SetItemHotkey(kind, id.clone(), move chosen))
+                .None => {}
+            }
+        } else { l.say("Use at least one modifier plus another key") }
+        return true
+    }
+    if l.drafting() { return l.on_editor_key(k) }
+    if !(l.editing is .None) {
+        if k.vk == VK_ENTER { l.commit_edit(); return true }
+        return k.vk == VK_TAB
+    }
+    let clipboard = l.nav.view == .Clipboard
+    if k.vk == VK_TAB { l.toggle_actions(); return true }
+    if k.vk == VK_ENTER {
+        if k.ctrl && l.nav.view == .Root { l.root_shortcut(.RunAsAdministrator) } else { let _ = l.follow(l.nav.execute(l.count(), l.action_count())) }
+        return true
+    }
+    if k.vk == VK_UP { if clipboard && k.ctrl && k.shift { l.run_clip(.MovePinUp) } else { l.step(false) }; return true }
+    if k.vk == VK_DOWN { if clipboard && k.ctrl && k.shift { l.run_clip(.MovePinDown) } else { l.step(true) }; return true }
+    if k.vk == VK_PAGE_UP { l.page(false); return true }
+    if k.vk == VK_PAGE_DOWN { l.page(true); return true }
+    // Holding the key to erase the query must not also leave the view.
+    if k.vk == VK_BACK && !(k.ctrl || k.alt || k.shift || k.win || k.repeat) { return l.follow(l.nav.back()) }
+    if k.ctrl && !k.alt { return l.on_command(k.vk, k.shift) }
+    false
+}
+
+fn Launcher.cancel(mut l: Launcher) {
+    if !(l.recording is .None) { l.recording = .None; l.say("Shortcut recording cancelled") }
+    else if l.drafting() { l.cancel_draft() }
+    else if !(l.editing is .None) { l.editing = .None; l.say("Editing cancelled"); l.sync_input() }
+    else { l.confirming = .None; let _ = l.follow(l.nav.escape()) }
+}
+
+fn Launcher.on_editor_key(mut l: Launcher, k: Key) -> bool {
+    if (k.vk == VK_ENTER || k.vk == 83u32) && k.ctrl && !k.alt { l.save_draft(); return true }
+    if k.vk == VK_ENTER && !l.in_draft { l.in_draft = true; return true }
+    if k.vk == VK_TAB { l.in_draft = !l.in_draft; return true }
+    l.confirming = .None
+    false
+}
+
+/// `Ctrl` and a letter, given by its virtual key.
+fn Launcher.on_command(mut l: Launcher, vk: u32, shift: bool) -> bool {
+    if vk == 75u32 && !shift { l.toggle_actions(); return true }
+    if vk == 188u32 && !shift { if l.nav.view != .Settings { l.go_to(.Settings) }; return true }
+    let selecting = l.input.caret != l.input.anchor
+    match l.nav.view {
+        .Root => { if vk == 70u32 && shift { l.root_shortcut(.ShowInExplorer); return true } }
+        .Settings => {}
+        .Clipboard => {
+            if shift { return false }
+            if vk >= 49u32 && vk <= 54u32 { l.set_filter((vk - 49u32).to_u64()); return true }
+            let a: Option<ClipAction> = match vk { 67u32 => .Some(.Copy), 84u32 => .Some(.CopyImageText), 80u32 => .Some(.TogglePin), 76u32 => .Some(.SetLabel), 83u32 => .Some(.SaveAsSnippet), 68u32 => .Some(.Delete), _ => .None }
+            if a is .Some(action) { l.run_clip(action); return true }
+        }
+        .Files => {
+            if vk == 70u32 && shift { l.run_file(.ShowInExplorer); return true }
+            // With part of the query selected, the search field copies it.
+            if vk == 67u32 && !shift && !selecting { l.run_file(.CopyPath); return true }
+        }
+        .Snippets => {
+            if shift { return false }
+            let a: Option<SnippetAction> = match vk { 67u32 => if selecting { .None } else { .Some(.Copy) }, 69u32 => .Some(.Edit), 78u32 => .Some(.New), 68u32 => .Some(.Delete), _ => .None }
+            if a is .Some(action) { l.run_snippet(action); return true }
+        }
+    }
+    false
+}

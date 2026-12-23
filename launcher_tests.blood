@@ -1,0 +1,132 @@
+namespace vein
+
+fn sample_launcher() -> Launcher {
+    let clips: Vec<Clip> = [
+        Clip { id: 5i64, text: "fijado", pinned: true, used: 1000i64, chars: 6i64 }
+        Clip { id: 4i64, text: "canción de cuna", used: DAY * 100i64 + 5000i64, chars: 15i64, source: "Bloc" }
+        Clip { id: 3i64, kind: .Image, width: 10i64, height: 20i64, used: DAY * 100i64 + 4000i64 }
+        Clip { id: 2i64, text: "https://a.com", kind: .Link, used: DAY * 99i64, chars: 13i64 }
+    ]
+    let apps: Vec<App> = [
+        App { id: "code", name: "Visual Studio Code", path: "C:\\code.exe", target: "C:\\code.exe", aumid: false }
+        App { id: "calc", name: "Calculadora", packaged: true, uses: 1i64, used: DAY * 90i64 }
+    ]
+    let states: Vec<CommandState> = []
+    for _ in commands() { states.push(CommandState {}) }
+    let l = Launcher {
+        all_clips: move clips, apps: move apps, commands: move states, indexing: false, settings: Settings { check_updates: false }
+        snippets: [Snippet { id: 1i64, name: "Firma", text: "Un saludo", uses: 0i64 }, Snippet { id: 2i64, name: "Saludo", text: "Hola", uses: 0i64 }]
+        time: Moment { now: DAY * 100i64 + 6000i64, offset: 0i64 }
+    }
+    l.start()
+    l.show_root(0u64)
+    l
+}
+
+fn press(vk: u32) -> Key { Key { vk, ctrl: false, alt: false, shift: false, win: false, repeat: false } }
+fn control(vk: u32) -> Key { Key { vk, ctrl: true, alt: false, shift: false, win: false, repeat: false } }
+
+fn Launcher.type_text(mut l: Launcher, text: str) { l.input = Field.of(text, false); l.on_query() }
+
+fn Launcher.took(mut l: Launcher, wanted: str) -> bool {
+    let found = false
+    for a in l.asks { if show_ask(a) == wanted { found = true } }
+    l.asks.clear()
+    found
+}
+
+fn show_ask(a: Ask) -> str {
+    match a {
+        .Hide => "hide", .Launch(id, admin) => "launch $id $admin", .OpenUrl(u) => "url $u", .Paste(id) => "paste $id", .CopyClip(id) => "copy $id"
+        .SetLabel(id, t) => "label $id $t", .DeleteClip(id) => "delete $id", .ClearUnpinned => "clear", .SaveSnippet(id, name, text) => "save $id $name $text"
+        .AppAlias(id, t) => "alias $id $t", .SearchFiles(q) => "files $q", .LoadPreview(id) => "preview $id", .Capture(_) => "capture", .SetLauncherHotkey(h) => "hotkey ${h.canonical}"
+        .SaveSetting(k, v) => "setting $k $v", .ReleaseFiles => "release", .OpenFile(p) => "open $p", _ => "other"
+    }
+}
+
+test "launcher: root search ranks commands, applications and the web" {
+    let l = sample_launcher()
+    assert l.root[0u64].id == "calc" && l.root.len() == 9u64
+    l.type_text("clip")
+    assert l.root[0u64].id == "clipboard-history" && l.root[l.root.len() - 1u64].kind == .WebPage
+    l.type_text("vsc")
+    assert l.root[0u64].id == "code"
+    assert l.on_key(press(VK_ENTER), .None) && l.took("launch code false")
+    assert l.on_key(control(VK_ENTER), .None) && l.took("launch code true")
+    assert l.on_key(press(VK_ESCAPE), .None) && l.input.text == "" && !l.took("hide")
+    assert l.on_key(press(VK_ESCAPE), .None) && l.took("hide")
+}
+
+test "launcher: clipboard history groups, filters, pastes and asks twice before clearing" {
+    let l = sample_launcher()
+    l.show_view(.Clipboard, 77u64)
+    assert l.clips.len() == 4u64 && l.clip_rows.len() == 7u64
+    assert l.on_key(press(VK_DOWN), .None) && l.on_key(press(VK_DOWN), .None) && l.took("preview 3")
+    l.type_text("cancion")
+    assert l.clips.len() == 1u64 && l.clip_rows.len() == 1u64
+    assert l.on_key(press(VK_ENTER), .None) && l.took("paste 4")
+    l.type_text("")
+    assert l.on_key(control(51u32), .None) && l.clips.len() == 1u64 && l.filter == 2u64
+    assert l.on_key(control(49u32), .None) && l.on_key(control(76u32), .None) && !(l.editing is .None)
+    l.input = Field.of(" etiqueta ", false)
+    assert l.on_key(press(VK_ENTER), .None) && l.took("label 5 etiqueta") && l.editing is .None
+    l.toggle_actions()
+    assert l.on_key(press(VK_UP), .None) && l.on_key(press(VK_ENTER), .None) && l.confirming == .ClearUnpinned && !l.took("clear")
+    assert l.on_key(press(VK_ENTER), .None) && l.took("clear")
+    // Leaving with `Backspace`, but not while the key repeats.
+    assert !l.on_key(Key { vk: VK_BACK, ctrl: false, alt: false, shift: false, win: false, repeat: true }, .None)
+    assert l.on_key(press(VK_BACK), .None) && l.took("hide")
+}
+
+test "launcher: snippets, files, settings and shortcuts" {
+    let l = sample_launcher()
+    l.show_view(.Snippets, 0u64)
+    l.type_text("saludo")
+    assert l.shown_snippets.len() == 2u64 && l.snippets[l.shown_snippets[0u64]].name == "Saludo"
+    assert l.on_key(control(78u32), .None) && l.drafting()
+    l.draft = Field.of("  \nnuevo texto", true)
+    assert l.on_key(press(VK_ESCAPE), .None) && l.drafting() && l.confirming == .DiscardDraft
+    assert l.on_key(control(VK_ENTER), .None) && l.took("save 0 nuevo texto   \nnuevo texto") && !l.drafting()
+    l.show_view(.Files, 0u64)
+    l.type_text("in")
+    l.set_files("in", [FileEntry { path: "C:\\a\\indice.txt", is_folder: false, modified: 1i64 }], "")
+    l.type_text("inf")
+    assert l.took("files inf")
+    assert l.on_key(press(VK_ENTER), .None)
+    l.set_files("viejo", [], "")
+    assert l.file_search is .RunningToOpen
+    l.set_files("inf", [FileEntry { path: "C:\\a\\informe.pdf", is_folder: false, modified: 1i64 }], "")
+    assert l.took("open C:\\a\\informe.pdf")
+    l.show_view(.Settings, 0u64)
+    assert l.on_key(press(VK_DOWN), .None) && l.on_key(press(VK_ENTER), .None) && l.settings.engine == 1u64 && l.took("setting search-engine DuckDuckGo")
+    assert l.on_key(press(VK_UP), .None) && l.on_key(press(VK_ENTER), .None) && l.recording is .Launcher
+    assert l.on_key(press(65u32), .None) && l.status.starts_with("Use at least")
+    assert l.on_key(control(186u32), shortcut_from_key("Semicolon", 209u32, true, false, false, false)) && l.took("hotkey control+Semicolon")
+    assert !l.show_after_update()
+}
+
+fn Launcher.show_after_update(mut l: Launcher) -> bool {
+    l.update = .Checking
+    l.set_update("9.0.0", "")
+    if !(l.update is .Available(_)) { return true }
+    l.update = .Unknown
+    l.set_update("9.0.0", "")
+    !(l.update is .Unknown)
+}
+
+test "text: dates, titles, sizes, folders and fields" {
+    let m = Moment { now: 1797895800000i64, offset: HOUR }
+    assert m.describe(m.now) == "00:30" && m.describe(m.now - HOUR) == "Yesterday 23:30" && m.describe(m.now - 2i64 * DAY) == "2026-12-20 00:30"
+    assert one_line("\r\n\n   first\tline \r\nsecond") == "first line" && one_line(" \n ") == "(blank)"
+    assert byte_size(900i64) == "900 B" && byte_size(1536i64) == "1.5 KB" && byte_size(5242880i64) == "5.0 MB"
+    assert short_folder("C:\\Users\\me\\Documents", "C:\\Users\\me") == "~\\Documents" && short_folder("C:\\Users\\merlin", "C:\\Users\\me") == "C:\\Users\\merlin"
+    assert initial("ñu") == "Ñ" && initial("  ") == "?"
+    let f = Field.of("uno dos", false)
+    assert f.key(VK_LEFT, true, true) is .Moved && f.selected() == "dos"
+    f.insert("tres", true)
+    f.insert("ñ", true)
+    assert f.text == "uno tresñ" && f.key(VK_BACK, false, false) is .Changed && f.text == "uno tres"
+    assert f.key(90u32, true, false) is .Changed && f.text == "uno dos" && f.key(89u32, true, false) is .Changed && f.text == "uno tres"
+    f.select_word(1u64)
+    assert f.selected() == "uno"
+}

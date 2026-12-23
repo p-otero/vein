@@ -1,0 +1,109 @@
+/// Global shortcuts. They are stored by the position of the key, with the names the web uses.
+namespace vein
+
+struct TypingKey { code: str, scan: u32 }
+
+/// Keys that type something, by their position.
+const TYPING_KEYS: [TypingKey; 47] = [
+    TypingKey { code: "Digit1", scan: 0x02u32 }, TypingKey { code: "Digit2", scan: 0x03u32 }, TypingKey { code: "Digit3", scan: 0x04u32 }
+    TypingKey { code: "Digit4", scan: 0x05u32 }, TypingKey { code: "Digit5", scan: 0x06u32 }, TypingKey { code: "Digit6", scan: 0x07u32 }
+    TypingKey { code: "Digit7", scan: 0x08u32 }, TypingKey { code: "Digit8", scan: 0x09u32 }, TypingKey { code: "Digit9", scan: 0x0Au32 }
+    TypingKey { code: "Digit0", scan: 0x0Bu32 }, TypingKey { code: "Minus", scan: 0x0Cu32 }, TypingKey { code: "Equal", scan: 0x0Du32 }
+    TypingKey { code: "KeyQ", scan: 0x10u32 }, TypingKey { code: "KeyW", scan: 0x11u32 }, TypingKey { code: "KeyE", scan: 0x12u32 }
+    TypingKey { code: "KeyR", scan: 0x13u32 }, TypingKey { code: "KeyT", scan: 0x14u32 }, TypingKey { code: "KeyY", scan: 0x15u32 }
+    TypingKey { code: "KeyU", scan: 0x16u32 }, TypingKey { code: "KeyI", scan: 0x17u32 }, TypingKey { code: "KeyO", scan: 0x18u32 }
+    TypingKey { code: "KeyP", scan: 0x19u32 }, TypingKey { code: "BracketLeft", scan: 0x1Au32 }, TypingKey { code: "BracketRight", scan: 0x1Bu32 }
+    TypingKey { code: "KeyA", scan: 0x1Eu32 }, TypingKey { code: "KeyS", scan: 0x1Fu32 }, TypingKey { code: "KeyD", scan: 0x20u32 }
+    TypingKey { code: "KeyF", scan: 0x21u32 }, TypingKey { code: "KeyG", scan: 0x22u32 }, TypingKey { code: "KeyH", scan: 0x23u32 }
+    TypingKey { code: "KeyJ", scan: 0x24u32 }, TypingKey { code: "KeyK", scan: 0x25u32 }, TypingKey { code: "KeyL", scan: 0x26u32 }
+    TypingKey { code: "Semicolon", scan: 0x27u32 }, TypingKey { code: "Quote", scan: 0x28u32 }, TypingKey { code: "Backquote", scan: 0x29u32 }
+    TypingKey { code: "Backslash", scan: 0x2Bu32 }, TypingKey { code: "KeyZ", scan: 0x2Cu32 }, TypingKey { code: "KeyX", scan: 0x2Du32 }
+    TypingKey { code: "KeyC", scan: 0x2Eu32 }, TypingKey { code: "KeyV", scan: 0x2Fu32 }, TypingKey { code: "KeyB", scan: 0x30u32 }
+    TypingKey { code: "KeyN", scan: 0x31u32 }, TypingKey { code: "KeyM", scan: 0x32u32 }, TypingKey { code: "Comma", scan: 0x33u32 }
+    TypingKey { code: "Period", scan: 0x34u32 }, TypingKey { code: "Slash", scan: 0x35u32 }
+]
+
+/// Other keys have the same virtual key on every keyboard.
+fn named_keys() -> Vec<(str, u32)> {
+    let keys: Vec<(str, u32)> = [
+        ("Space", 32u32), ("Enter", 13u32), ("Tab", 9u32), ("Backspace", 8u32), ("Insert", 45u32), ("Delete", 46u32), ("Home", 36u32), ("End", 35u32)
+        ("PageUp", 33u32), ("PageDown", 34u32), ("ArrowLeft", 37u32), ("ArrowUp", 38u32), ("ArrowRight", 39u32), ("ArrowDown", 40u32)
+        ("PrintScreen", 44u32), ("Pause", 19u32), ("ScrollLock", 145u32), ("CapsLock", 20u32), ("NumLock", 144u32)
+        ("NumpadMultiply", 106u32), ("NumpadAdd", 107u32), ("NumpadSubtract", 109u32), ("NumpadDecimal", 110u32), ("NumpadDivide", 111u32)
+        ("AudioVolumeMute", 173u32), ("AudioVolumeDown", 174u32), ("AudioVolumeUp", 175u32), ("MediaTrackNext", 176u32), ("MediaTrackPrevious", 177u32)
+        ("MediaStop", 178u32), ("MediaPlayPause", 179u32)
+    ]
+    for n in 0u32..10u32 { keys.push(("Numpad$n", 96u32 + n)) }
+    for n in 1u32..25u32 { keys.push(("F$n", 111u32 + n)) }
+    keys
+}
+
+/// The name of the key that was pressed, or nothing for the ones that cannot end a shortcut.
+pub fn key_code(vk: u32, scan: u32) -> str {
+    for k in named_keys() { let (code, v) = k; if v == vk { return code.clone() } }
+    for k in TYPING_KEYS { if k.scan == scan { return k.code.clone() } }
+    ""
+}
+
+/// The modifiers and the virtual key that Windows waits for, given what is stored.
+///
+/// `virtual_key` tells which one a position has on the keyboard in use, so `Ctrl+Ñ`, stored as
+/// `control+Semicolon`, waits for the key that says Ñ.
+pub fn registration(canonical: str) -> Option<(u32, u32)> needs { Win } {
+    let mods: u32 = 0u32
+    let code: str = ""
+    for part in canonical.split("+") {
+        if part == "alt" { mods = mods | 1u32 }
+        else if part == "control" { mods = mods | 2u32 }
+        else if part == "shift" { mods = mods | 4u32 }
+        else if part == "super" { mods = mods | 8u32 }
+        else { code = part.clone() }
+    }
+    for k in named_keys() { let (name, vk) = k; if name == code { return .Some((mods, vk)) } }
+    for k in TYPING_KEYS { if k.code == code {
+        let vk = Win.map_key_in(k.scan, 3u32, Win.layout(0u32))
+        return if vk == 0u32 { .None } else { .Some((mods, vk)) }
+    } }
+    .None
+}
+
+pub enum HotkeyFor { Launcher, Command(u64), Application(str) }
+
+pub struct Binding { id: i32, slot: str, canonical: str, action: HotkeyFor }
+
+/// The shortcuts this program has asked Windows for.
+pub struct Hotkeys { window: u64, all: Vec<Binding> = [], next: i32 = 1i32 }
+
+fn Hotkeys.ask(k: Hotkeys, id: i32, canonical: str) -> str needs { Win } {
+    let .Some((mods, vk)) = registration(canonical) else { return "this key cannot be used" }
+    // Holding the keys does not repeat it.
+    if Win.hotkey(k.window, id, mods | 0x4000u32, vk) == 0i32 { return "HotKey already registered" }
+    ""
+}
+
+/// Register a shortcut in the place of the one it had. If Windows refuses, the previous one stays.
+/// Returns the error, or nothing.
+pub fn Hotkeys.set(mut k: Hotkeys, slot: str, canonical: str, move action: HotkeyFor) -> str needs { Win } {
+    let old: str = ""
+    for b in k.all { if b.slot == slot { old = b.canonical.clone(); let _ = Win.drop_hotkey(k.window, b.id) } }
+    let id = k.next
+    let error = k.ask(id, canonical)
+    if error.len() > 0u64 {
+        for b in k.all { if b.slot == slot { let _ = k.ask(b.id, old) } }
+        return error
+    }
+    k.next += 1i32
+    k.forget(slot)
+    k.all.push(Binding { id, slot: slot.clone(), canonical: canonical.clone(), action: move action })
+    ""
+}
+
+fn Hotkeys.forget(mut k: Hotkeys, slot: str) {
+    let i: u64 = 0u64
+    while i < k.all.len() { if k.all[i].slot == slot { let _ = try k.all.remove(i) } else { i += 1u64 } }
+}
+
+pub fn Hotkeys.clear(mut k: Hotkeys, slot: str) needs { Win } {
+    for b in k.all { if b.slot == slot { let _ = Win.drop_hotkey(k.window, b.id) } }
+    k.forget(slot)
+}

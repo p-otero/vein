@@ -1,0 +1,325 @@
+/// Draws a capture on plain pixels: what the user sees, and the picture that is copied.
+///
+/// Measuring the distance from each pixel to a shape gives smooth edges. It works on whole
+/// numbers: sixteenths of a pixel.
+namespace vein
+
+const FINE: i64 = 16i64
+
+/// The red of eskais-ui's `destructive`: it stands out on light and dark screens.
+const INK: u32 = 0xFF4D52u32
+const REDACTED: u32 = 0x171717u32
+
+/// The desktop as it was when the capture started. Rows of the whole area, top first.
+pub struct Shot { area: Zone, px: Vec<u32> }
+
+/// The pixels of one part of the desktop. Nothing is painted outside `clip`.
+pub struct Sheet { area: Zone, clip: Zone, px: Vec<u32> }
+
+/// How strongly each pixel of a text is painted.
+pub struct Letters { width: i32, strength: Vec<u8> }
+
+@derive(Copy) struct Fine { x: i64, y: i64 }
+/// The centre of a pixel.
+fn centre_of(p: Spot) -> Fine { Fine { x: p.x.to_i64() * FINE + 8i64, y: p.y.to_i64() * FINE + 8i64 } }
+
+fn long(x: i64, y: i64) -> i64 { std.f64.sqrt((x * x + y * y).to_f64()).to_i64() }
+fn plain(v: i64) -> i64 { if v < 0i64 { 0i64 - v } else { v } }
+
+/// How much of a pixel a shape covers, from how far its edge is. Inside is negative.
+fn cover(distance: i64) -> u32 { (std.num.max(std.num.min(8i64 - distance, FINE), 0i64) * 255i64 / FINE).to_u32() }
+
+/// `over` on top of `under`; a strength of 255 hides it completely.
+fn mixed(under: u32, over: u32, strength: u32) -> u32 {
+    if strength == 0u32 { return under }
+    if strength >= 255u32 { return over }
+    let out: u32 = 0u32
+    for shift in [16u32, 8u32, 0u32] {
+        out = out | (((((under >> shift) & 255u32) * (255u32 - strength) + ((over >> shift) & 255u32) * strength + 127u32) / 255u32) << shift)
+    }
+    out
+}
+
+/// What is outside the selection: the screen at a bit less than half its light.
+fn dimmed(c: u32) -> u32 { ((c >> 1u32) & 0x7F7F7Fu32) - ((c >> 4u32) & 0x0F0F0Fu32) }
+
+fn Sheet.reach(s: Sheet, z: Zone) -> Zone { let part = z.shared(s.clip).shared(s.area); if part.is_empty() { NOWHERE } else { part } }
+fn Sheet.place(s: Sheet, x: i32, y: i32) -> u64 { ((y - s.area.top).to_i64() * s.area.width().to_i64() + (x - s.area.left).to_i64()).to_u64() }
+
+fn Sheet.fill(mut s: Sheet, z: Zone, c: u32) {
+    let z = s.reach(z)
+    for y in z.top..z.bottom { let at = s.place(z.left, y); for i in 0u64..z.width().to_u64() { s.px[at + i] = c } }
+}
+
+/// A line with round ends, `width` sixteenths of a pixel wide.
+fn Sheet.line(mut s: Sheet, a: Fine, b: Fine, width: i64, c: u32) {
+    let reach = (width / 32i64).to_i32() + 2i32
+    let z = s.reach(Zone { left: (std.num.min(a.x, b.x) >> 4i64).to_i32(), top: (std.num.min(a.y, b.y) >> 4i64).to_i32(), right: (std.num.max(a.x, b.x) >> 4i64).to_i32() + 1i32, bottom: (std.num.max(a.y, b.y) >> 4i64).to_i32() + 1i32 }.grown(reach))
+    let lx = b.x - a.x
+    let ly = b.y - a.y
+    let square = lx * lx + ly * ly
+    let whole = std.num.max(long(lx, ly), 1i64)
+    for y in z.top..z.bottom {
+        let at = s.place(z.left, y)
+        for i in 0u64..z.width().to_u64() {
+            let p = centre_of(Spot { x: z.left + i.to_i32(), y })
+            let x = p.x - a.x
+            let v = p.y - a.y
+            let along = x * lx + v * ly
+            let d = if along <= 0i64 { long(x, v) } else if along >= square { long(p.x - b.x, p.y - b.y) } else { plain(x * ly - v * lx) / whole }
+            s.px[at + i] = mixed(s.px[at + i], c, cover(d - width / 2i64))
+        }
+    }
+}
+
+fn from_box(p: Spot, z: Zone, radius: i32) -> i64 {
+    let r = radius.to_i64() * FINE
+    let f = centre_of(p)
+    let x = std.num.max(z.left.to_i64() * FINE - f.x, f.x - z.right.to_i64() * FINE) + r
+    let y = std.num.max(z.top.to_i64() * FINE - f.y, f.y - z.bottom.to_i64() * FINE) + r
+    long(std.num.max(x, 0i64), std.num.max(y, 0i64)) + std.num.min(std.num.max(x, y), 0i64) - r
+}
+
+fn Sheet.box(mut s: Sheet, z: Zone, radius: i32, c: u32) {
+    let part = s.reach(z)
+    for y in part.top..part.bottom {
+        let at = s.place(part.left, y)
+        for i in 0u64..part.width().to_u64() { s.px[at + i] = mixed(s.px[at + i], c, cover(from_box(Spot { x: part.left + i.to_i32(), y }, z, radius))) }
+    }
+}
+
+/// The outline of a rounded box, `width` pixels deep and inside `z`.
+fn Sheet.ring(mut s: Sheet, z: Zone, radius: i32, width: i32, c: u32) {
+    let half = width.to_i64() * FINE / 2i64
+    let depth = radius + width + 1i32
+    // The middle of a large box holds nothing to paint.
+    let parts: Vec<Zone> = if z.width() <= depth * 2i32 || z.height() <= depth * 2i32 { [z] } else { z.without(z.grown(0i32 - depth)) }
+    for one in parts {
+        let part = s.reach(one)
+        for y in part.top..part.bottom {
+            let at = s.place(part.left, y)
+            for i in 0u64..part.width().to_u64() { s.px[at + i] = mixed(s.px[at + i], c, cover(plain(from_box(Spot { x: part.left + i.to_i32(), y }, z, radius) + half) - half)) }
+        }
+    }
+}
+
+/// Paint a text whose top left corner is `p`.
+fn Sheet.letters(mut s: Sheet, m: Letters, p: Spot, c: u32) {
+    if m.width == 0i32 { return }
+    let z = s.reach(sized(p.x, p.y, m.width, m.strength.len().to_i32() / m.width))
+    for y in z.top..z.bottom {
+        let at = s.place(z.left, y)
+        let from = ((y - p.y) * m.width + z.left - p.x).to_u64()
+        for i in 0u64..z.width().to_u64() { s.px[at + i] = mixed(s.px[at + i], c, m.strength[from + i].to_u32()) }
+    }
+}
+
+/// A line of text, `size` pixels high, drawn by Windows with the font of the program.
+fn letters(text: str, size: i32) -> Letters needs { Win } {
+    let units = std.sys.utf8_to_utf16_nul(text)
+    let n = units.len() - 1u64
+    if n == 0u64 { return Letters { width: 0i32, strength: [] } }
+    let screen = Win.screen_dc(0u64)
+    let d = Win.memory_dc(screen)
+    let font = Win.font(0i32 - size, 0i32, 0i32, 0i32, 0i32, 0u32, 0u32, 0u32, 1u32, 0u32, 0u32, 4u32, 0u32, wide("Geist Medium").view_of())
+    let old_font = Win.select(d, font)
+    let extent: [i32; 2] = [0i32, 0i32]
+    let _ = Win.text_size(d, units.view_of(), n.to_i32(), mut extent)
+    let w = std.num.min(std.num.max(extent[0], 1i32), 8192i32)
+    let h = std.num.max(extent[1], 1i32)
+    let b = Win.bitmap(screen, w, h)
+    let old = Win.select(d, b)
+    let _ = Win.text_colour(d, 16777215u32)
+    let _ = Win.back_colour(d, 0u32)
+    let all: [i32; 4] = [0i32, 0i32, w, h]
+    let _ = Win.text_out(d, 0i32, 0i32, 2u32, all, units.view_of(), n.to_u32(), 0u64)
+    let _ = Win.select(d, old)
+    let px: Vec<u32> = Vec.filled((w * h).to_u64(), 0u32)
+    let info = image_header(w, h)
+    let _ = Win.bitmap_bits(d, b, 0u32, h.to_u32(), mut px.view_of_mut(), mut info, 0u32)
+    let _ = Win.delete_object(b)
+    let _ = Win.select(d, old_font)
+    let _ = Win.delete_object(font)
+    let _ = Win.delete_dc(d)
+    let _ = Win.release_dc(0u64, screen)
+    let strength: Vec<u8> = Vec.with_capacity(px.len())
+    for p in px { strength.push((p & 255u32).to_u8()) }
+    Letters { width: w, strength: move strength }
+}
+
+/// Copy a part of the desktop, dimmed outside `lit`.
+fn cut_out(shot: Shot, part: Zone, lit: Zone) -> Sheet {
+    let z = part.shared(shot.area)
+    if z.is_empty() { return Sheet { area: NOWHERE, clip: NOWHERE, px: [] } }
+    let out: Vec<u32> = Vec.with_capacity(z.width().to_u64() * z.height().to_u64())
+    for y in z.top..z.bottom {
+        let at = ((y - shot.area.top).to_i64() * shot.area.width().to_i64() + (z.left - shot.area.left).to_i64()).to_u64()
+        let inside = y >= lit.top && y < lit.bottom
+        for x in z.left..z.right {
+            let c = shot.px[at + (x - z.left).to_u64()] & 16777215u32
+            out.push(if inside && x >= lit.left && x < lit.right { c } else { dimmed(c) })
+        }
+    }
+    Sheet { area: z, clip: z, px: move out }
+}
+
+/// What `part` of the screen shows during the capture.
+pub fn capture_view(shot: Shot, s: Session, part: Zone) -> Sheet needs { Win } {
+    let lit = s.highlighted() ?? NOWHERE
+    let c = cut_out(shot, part, lit)
+    let everywhere = c.clip
+    if s.highlighted() is .Some(_) {
+        c.clip = everywhere.shared(lit)
+        c.shapes(s)
+        c.clip = everywhere
+        for side in lit.grown(1i32).sides(1i32) { c.fill(side, 0xE5E5E5u32) }
+    }
+    if s.note_area() is .Some(area) && s.under() is .Some(note) {
+        c.box(area, note.padding, 0x171717u32)
+        c.ring(area, note.padding, 1i32, 0x3C3C3Cu32)
+        c.write_note(note, area, s.writes_note())
+    }
+    if s.size_tag() is .Some(tag) { c.tag(tag.0, tag.1) }
+    if s.toolbar() is .Some(bar) {
+        c.buttons(s, bar)
+        if bar.hint is .Some(z) { c.tag(z, bar.text) }
+    }
+    c
+}
+
+/// The selected part with its shapes and its note, as a 32-bit `CF_DIB` block.
+pub fn capture_picture(shot: Shot, s: Session) -> Vec<u8> needs { Win } {
+    let z = (s.selection ?? NOWHERE).shared(shot.area)
+    let c = cut_out(shot, z, z)
+    c.shapes(s)
+    if s.under() is .Some(note) {
+        let whole = sized(z.left, z.top, note.width, z.height() + note.height())
+        let px: Vec<u32> = Vec.with_capacity(whole.width().to_u64() * whole.height().to_u64())
+        for y in 0u64..whole.height().to_u64() {
+            for x in 0u64..whole.width().to_u64() { px.push(if y < z.height().to_u64() && x < z.width().to_u64() { c.px[y * z.width().to_u64() + x] } else { 0x171717u32 }) }
+        }
+        c = Sheet { area: whole, clip: whole, px: move px }
+        c.write_note(note, Zone { left: whole.left, top: z.bottom, right: whole.right, bottom: whole.bottom }, false)
+    }
+    let w = c.area.width().to_u64()
+    let h = c.area.height().to_u64()
+    let out: Vec<u8> = Vec.with_capacity(40u64 + w * h * 4u64)
+    let head: [u32; 10] = [40u32, w.to_u32(), h.to_u32(), 2097153u32, 0u32, (w * h * 4u64).to_u32(), 0u32, 0u32, 0u32, 0u32]
+    for v in head { for shift in [0u32, 8u32, 16u32, 24u32] { out.push(((v >> shift) & 255u32).to_u8()) } }
+    // Rows go bottom first: some applications do not read the other order.
+    for y in 0u64..h {
+        let row = (h - 1u64 - y) * w
+        for x in 0u64..w { let v = c.px[row + x]; out.push((v & 255u32).to_u8()); out.push(((v >> 8u32) & 255u32).to_u8()); out.push(((v >> 16u32) & 255u32).to_u8()); out.push(0u8) }
+    }
+    out
+}
+
+fn Sheet.write_note(mut c: Sheet, note: Note, area: Zone, writing: bool) needs { Win } {
+    let left = area.left + note.padding
+    let end = left
+    let y = area.top + note.padding
+    for i in 0u64..note.lines.len() {
+        y = area.top + note.padding + note.line_height() * i.to_i32()
+        let m = letters(note.lines[i], note.size)
+        end = left + m.width + 1i32
+        c.letters(m, Spot { x: left, y }, 0xFAFAFAu32)
+    }
+    if writing { c.fill(sized(end, y, std.num.max(note.size / 8i32, 1i32), note.size * 5i32 / 4i32), 0xFAFAFAu32) }
+}
+
+fn Sheet.shapes(mut c: Sheet, s: Session) needs { Win } {
+    for one in s.shapes { c.stroke(s, one, false) }
+    // Only a text that is still being written has a caret.
+    if s.live is .Some(one) { c.stroke(s, one, true) }
+}
+
+fn Sheet.stroke(mut c: Sheet, s: Session, one: Stroke, live: bool) needs { Win } {
+    let thick = s.stroke()
+    let width = thick.to_i64() * FINE
+    match one.tool {
+        .Arrow => c.arrow(centre_of(one.from), centre_of(one.to), width)
+        .Box => c.ring(one.zone(), thick * 2i32, thick, INK)
+        .Pen => for i in 1u64..std.num.max(one.trace.len(), 1u64) { c.line(centre_of(one.trace[i - 1u64]), centre_of(one.trace[i]), width, INK) }
+        .Text => {
+            let m = letters(one.text, s.text_size())
+            let end = one.from.x + m.width + 1i32
+            c.letters(m, one.from, INK)
+            if live { c.fill(sized(end, one.from.y, thick / 2i32, s.text_size() * 5i32 / 4i32), INK) }
+        }
+        // Solid, because blurred text can be read back.
+        .Redact => c.fill(one.zone(), REDACTED)
+        _ => {}
+    }
+}
+
+fn Sheet.arrow(mut c: Sheet, a: Fine, b: Fine, width: i64) {
+    c.line(a, b, width, INK)
+    let x = a.x - b.x
+    let y = a.y - b.y
+    let whole = std.num.max(long(x, y), 1i64)
+    let head = std.num.min(width * 5i64, whole)
+    // The head opens 35 degrees to each side: its cosine and sine, in thousandths.
+    for side in [574i64, -574i64] {
+        c.line(b, Fine { x: b.x + (x * 819i64 - y * side) * head / whole / 1000i64, y: b.y + (y * 819i64 + x * side) * head / whole / 1000i64 }, width, INK)
+    }
+}
+
+/// A short text in a pill, centred.
+fn Sheet.tag(mut c: Sheet, z: Zone, text: str) needs { Win } {
+    let r = z.height() / 2i32
+    c.box(z, r, 0x171717u32)
+    c.ring(z, r, 1i32, 0x3C3C3Cu32)
+    let m = letters(text, r)
+    let h = m.strength.len().to_i32() / std.num.max(m.width, 1i32)
+    let at = Spot { x: z.left + (z.width() - m.width) / 2i32, y: z.top + (z.height() - h) / 2i32 }
+    c.letters(m, at, 0xFAFAFAu32)
+}
+
+fn Sheet.buttons(mut c: Sheet, s: Session, bar: Toolbar) {
+    let r = bar.area.height() / 2i32
+    c.box(bar.area, r, 0x171717u32)
+    c.ring(bar.area, r, 1i32, 0x3C3C3Cu32)
+    for i in 0u64..TAPS.len() {
+        let tap = TAPS[i]
+        let z = bar.button(i)
+        let selected = if tap == .Note { s.writes_note() } else { tap == s.tool && !s.writes_note() }
+        let hovered = if s.hover is .Some(h) { h == tap } else { false }
+        let ink = if selected { 0x171717u32 } else if tap == .Undo && s.shapes.len() == 0u64 { 0x3C3C3Cu32 } else if tap == .Copy || hovered { 0xFAFAFAu32 } else { 0xB1B1B1u32 }
+        if selected { c.box(z.grown(-1i32), z.height() / 2i32 - 1i32, 0xE5E5E5u32) } else if hovered { c.box(z.grown(-1i32), z.height() / 2i32 - 1i32, 0x262626u32) }
+        // Half the button, centred.
+        let unit = z.width().to_i64() * FINE / 2i64
+        let before: (i64, i64) = (-1i64, -1i64)
+        for p in button_lines(tap) {
+            if p.0 >= 0i64 && before.0 >= 0i64 { c.line(icon_place(z, unit, before), icon_place(z, unit, p), unit / 12i64, ink) }
+            before = p
+        }
+    }
+}
+
+fn icon_place(z: Zone, unit: i64, p: (i64, i64)) -> Fine { Fine { x: z.left.to_i64() * FINE + unit / 2i64 + p.0 * unit / 24i64, y: z.top.to_i64() * FINE + unit / 2i64 + p.1 * unit / 24i64 } }
+
+/// Lucide icons, as the lines that join these points of a 24 unit square. A negative point lifts
+/// the pen.
+fn button_lines(t: Tap) -> Vec<(i64, i64)> {
+    let up: (i64, i64) = (-1i64, -1i64)
+    match t {
+        .Arrow => [(7i64, 17i64), (17i64, 7i64), up, (8i64, 7i64), (17i64, 7i64), (17i64, 16i64)]
+        .Box => [(4i64, 5i64), (20i64, 5i64), (20i64, 19i64), (4i64, 19i64), (4i64, 5i64)]
+        .Pen => [(3i64, 21i64), (4i64, 16i64), (17i64, 3i64), (21i64, 7i64), (8i64, 20i64), (3i64, 21i64), up, (14i64, 6i64), (18i64, 10i64)]
+        .Text => [(5i64, 7i64), (5i64, 4i64), (19i64, 4i64), (19i64, 7i64), up, (12i64, 4i64), (12i64, 20i64), up, (9i64, 20i64), (15i64, 20i64)]
+        .Redact => [(4i64, 6i64), (20i64, 6i64), (20i64, 18i64), (4i64, 18i64), (4i64, 6i64), up, (4i64, 18i64), (16i64, 6i64), up, (8i64, 18i64), (20i64, 6i64)]
+        .Note => [(4i64, 5i64), (20i64, 5i64), (20i64, 17i64), (9i64, 17i64), (4i64, 21i64), (4i64, 5i64), up, (8i64, 9i64), (16i64, 9i64), up, (8i64, 13i64), (13i64, 13i64)]
+        .Undo => [(9i64, 14i64), (4i64, 9i64), (9i64, 4i64), up, (4i64, 9i64), (15i64, 9i64), (18i64, 10i64), (20i64, 13i64), (20i64, 16i64), (18i64, 19i64), (15i64, 20i64), (11i64, 20i64)]
+        .Cancel => [(6i64, 6i64), (18i64, 18i64), up, (18i64, 6i64), (6i64, 18i64)]
+        .Copy => [(4i64, 12i64), (9i64, 17i64), (20i64, 6i64)]
+    }
+}
+
+test "sheet: what falls outside is not painted" {
+    let c = Sheet { area: sized(10i32, 10i32, 4i32, 4i32), clip: sized(10i32, 10i32, 4i32, 4i32), px: Vec.filled(16u64, 0u32) }
+    c.fill(sized(0i32, 11i32, 5i32, 1i32), 255u32)
+    c.fill(sized(12i32, 13i32, 50i32, 50i32), 255u32)
+    c.box(sized(-50i32, 0i32, 20i32, 100i32), 3i32, 9u32)
+    c.line(centre_of(Spot { x: -5i32, y: -5i32 }), centre_of(Spot { x: 50i32, y: -5i32 }), 64i64, 9u32)
+    assert c.px[14u64] == 255u32 && c.px[15u64] == 255u32 && c.px[4u64] == 0u32 && c.px[0u64] == 0u32
+}

@@ -1,0 +1,458 @@
+/// Launcher domain and interaction state. It touches neither Windows nor the disk.
+namespace vein
+
+/// Stable identifier of a built-in command.
+@derive(Copy, Eq) pub enum CommandId { AnnotateArea, CaptureArea, CaptureText, ClipboardHistory, SearchFiles, Settings, Snippets }
+
+@derive(Copy, Eq) pub enum View { Root, Clipboard, Files, Settings, Snippets }
+@derive(Copy, Eq) pub enum Origin { Root, Hotkey }
+@derive(Copy, Eq) pub enum CaptureKind { Copy, Annotate, Text }
+@derive(Copy, Eq) pub enum Target { View(View), Capture(CaptureKind) }
+@derive(Copy, Eq) pub enum RootKind { Application, Command, WebPage }
+
+pub struct CommandDef { id: CommandId, key: str, name: str, target: Target }
+
+pub fn commands() -> Vec<CommandDef> {
+    [
+        CommandDef { id: .AnnotateArea, key: "annotate-area", name: "Screenshot and Annotate", target: .Capture(.Annotate) }
+        CommandDef { id: .CaptureArea, key: "capture-area", name: "Screenshot Area", target: .Capture(.Copy) }
+        CommandDef { id: .CaptureText, key: "capture-text", name: "Copy Text from Screen", target: .Capture(.Text) }
+        CommandDef { id: .ClipboardHistory, key: "clipboard-history", name: "Clipboard History", target: .View(.Clipboard) }
+        CommandDef { id: .SearchFiles, key: "search-files", name: "Search Files", target: .View(.Files) }
+        CommandDef { id: .Settings, key: "settings", name: "Settings", target: .View(.Settings) }
+        CommandDef { id: .Snippets, key: "snippets", name: "Snippets", target: .View(.Snippets) }
+    ]
+}
+
+pub fn RootKind.key(k: RootKind) -> str {
+    match k { .Application => "application", .Command => "built-in-command", .WebPage => "web-page" }
+}
+
+/// Name under which the global shortcut of an item is registered and stored.
+pub fn hotkey_slot(kind: RootKind, id: str) -> str { "item:${kind.key()}:$id" }
+
+@derive(Copy, Eq) pub enum RootAction { Open, RunAsAdministrator, ShowInExplorer, SetHotkey, ClearHotkey, SetAlias, ClearAlias }
+
+pub fn RootAction.label(a: RootAction) -> str {
+    match a {
+        .Open => "Open"
+        .RunAsAdministrator => "Run as administrator"
+        .ShowInExplorer => "Show in Explorer"
+        .SetHotkey => "Configure · Set Hotkey"
+        .ClearHotkey => "Configure · Clear Hotkey"
+        .SetAlias => "Configure · Set Alias"
+        .ClearAlias => "Configure · Clear Alias"
+    }
+}
+
+pub fn RootAction.shortcut(a: RootAction) -> str {
+    match a { .RunAsAdministrator => "ctrl+enter", .ShowInExplorer => "ctrl+shift+f", _ => "enter" }
+}
+
+pub fn root_actions(kind: RootKind, has_alias: bool, has_hotkey: bool, admin: bool) -> Vec<RootAction> {
+    let actions: Vec<RootAction> = [.Open]
+    // It only lasts as long as the query, so there is nothing to configure.
+    if kind == .WebPage { return actions }
+    if kind == .Application && admin { actions.push(.RunAsAdministrator); actions.push(.ShowInExplorer) }
+    actions.push(.SetHotkey)
+    if has_hotkey { actions.push(.ClearHotkey) }
+    actions.push(.SetAlias)
+    if has_alias { actions.push(.ClearAlias) }
+    actions
+}
+
+@derive(Copy, Eq) pub enum Mode { Search, Actions }
+@derive(Copy, Eq) pub enum Effect { None, Primary, Action, ClearQuery, ViewChanged, Hide }
+
+/// Keyboard navigation. Each view keeps its own query, so closing one brings back what was there.
+pub struct Nav {
+    view: View = .Root
+    origin: Origin = .Root
+    root_query: str = ""
+    query: str = ""
+    mode: Mode = .Search
+    selected: u64 = 0u64
+    action: u64 = 0u64
+}
+
+pub fn Nav.text(n: Nav) -> view str { if n.view == .Root { n.root_query } else { n.query } }
+
+pub fn Nav.set_text(mut n: Nav, move text: str) {
+    if n.view == .Root { n.root_query = move text } else { n.query = move text }
+    n.mode = .Search
+    n.selected = 0u64
+    n.action = 0u64
+}
+
+pub fn Nav.show_root(mut n: Nav) {
+    n.view = .Root
+    n.origin = .Root
+    n.mode = .Search
+    n.selected = 0u64
+    n.action = 0u64
+}
+
+pub fn Nav.open(mut n: Nav, to: View, origin: Origin) {
+    n.view = to
+    n.origin = origin
+    n.mode = .Search
+    n.selected = 0u64
+    n.action = 0u64
+    if to != .Root { n.query = "" }
+}
+
+pub fn Nav.step(mut n: Nav, forward: bool, results: u64, actions: u64) {
+    if n.mode == .Actions { n.action = moved(n.action, forward, actions) } else { n.selected = moved(n.selected, forward, results) }
+}
+
+pub fn Nav.execute(mut n: Nav, results: u64, actions: u64) -> Effect {
+    if results == 0u64 { return .None }
+    n.clamp(results)
+    if n.mode == .Search { return .Primary }
+    if actions == 0u64 { return .None }
+    if n.action >= actions { n.action = actions - 1u64 }
+    .Action
+}
+
+pub fn Nav.open_actions(mut n: Nav, results: u64, actions: u64) {
+    if results > 0u64 && actions > 0u64 { n.mode = .Actions; n.action = 0u64 }
+}
+
+pub fn Nav.close_actions(mut n: Nav) { n.mode = .Search; n.action = 0u64 }
+
+pub fn Nav.clamp(mut n: Nav, results: u64) {
+    if results == 0u64 { n.selected = 0u64 } else if n.selected >= results { n.selected = results - 1u64 }
+}
+
+pub fn Nav.escape(mut n: Nav) -> Effect {
+    if n.mode == .Actions { n.close_actions(); return .None }
+    if n.text().len() > 0u64 {
+        n.set_text("")
+        return .ClearQuery
+    }
+    n.leave()
+}
+
+/// `Backspace` with nothing written leaves the view.
+pub fn Nav.back(mut n: Nav) -> Effect {
+    if n.text().len() > 0u64 || n.view == .Root { return .None }
+    n.leave()
+}
+
+fn Nav.leave(mut n: Nav) -> Effect {
+    if n.view == .Root || n.origin == .Hotkey { return .Hide }
+    n.show_root()
+    .ViewChanged
+}
+
+fn moved(at: u64, forward: bool, count: u64) -> u64 {
+    if count == 0u64 { return 0u64 }
+    if forward { return (at + 1u64) % count }
+    if at == 0u64 || at >= count { count - 1u64 } else { at - 1u64 }
+}
+
+/// A copy of the bytes from `from` to `to`.
+pub fn cut(s: str, from: u64, to: u64) -> str { s[from..to].clone() }
+
+// ---- Clipboard ----
+
+@derive(Copy, Eq) pub enum ClipKind { Text, Link, Code, Color, Image }
+
+pub fn ClipKind.label(k: ClipKind) -> str {
+    match k { .Text => "Text", .Link => "Link", .Code => "Code", .Color => "Color", .Image => "Image" }
+}
+
+pub fn kind_of_text(text: str) -> ClipKind {
+    let t: view str = text.trim_view()
+    if is_link(t) { return .Link }
+    if parse_color(t) is .Some(_) { return .Color }
+    if looks_like_code(t) { .Code } else { .Text }
+}
+
+/// Filters above the list, in order: `Ctrl+1` picks the first.
+pub const FILTERS: u64 = 6u64
+pub fn filter_label(i: u64) -> str {
+    match i { 0u64 => "All", 1u64 => "Text", 2u64 => "Links", 3u64 => "Code", 4u64 => "Colors", _ => "Images" }
+}
+pub fn filter_accepts(i: u64, k: ClipKind) -> bool {
+    match i { 0u64 => true, 1u64 => k == .Text, 2u64 => k == .Link, 3u64 => k == .Code, 4u64 => k == .Color, _ => k == .Image }
+}
+
+@derive(Copy, Eq) pub enum Section { None, Pinned, Today, Yesterday, ThisWeek, Earlier }
+
+pub fn Section.label(s: Section) -> str {
+    match s { .None => "", .Pinned => "Pinned", .Today => "Today", .Yesterday => "Yesterday", .ThisWeek => "Last 7 days", .Earlier => "Earlier" }
+}
+
+const DAY: i64 = 86400000i64
+
+pub fn section_of(pinned: bool, at: i64, today: i64) -> Section {
+    if pinned { return .Pinned }
+    if at >= today { return .Today }
+    if at >= today - DAY { return .Yesterday }
+    if at >= today - 6i64 * DAY { .ThisWeek } else { .Earlier }
+}
+
+@derive(Copy, Eq) pub enum ClipAction { Paste, Copy, CopyImageText, TogglePin, SetLabel, MovePinUp, MovePinDown, SaveAsSnippet, Delete, IgnoreSource, ClearUnpinned }
+
+pub fn ClipAction.label(a: ClipAction, pinned: bool) -> str {
+    match a {
+        .Paste => "Paste"
+        .Copy => "Copy"
+        .CopyImageText => "Copy Text from Image"
+        .TogglePin => if pinned { "Unpin" } else { "Pin" }
+        .SetLabel => "Set Label"
+        .MovePinUp => "Move Pin Up"
+        .MovePinDown => "Move Pin Down"
+        .SaveAsSnippet => "Save as Snippet"
+        .Delete => "Delete"
+        .IgnoreSource => "Stop Recording This Application"
+        .ClearUnpinned => "Delete All Unpinned"
+    }
+}
+
+pub fn ClipAction.shortcut(a: ClipAction) -> str {
+    match a {
+        .Paste => "Enter"
+        .Copy => "Ctrl+C"
+        .CopyImageText => "Ctrl+T"
+        .TogglePin => "Ctrl+P"
+        .SetLabel => "Ctrl+L"
+        .MovePinUp => "Ctrl+Shift+Up"
+        .MovePinDown => "Ctrl+Shift+Down"
+        .Delete => "Ctrl+D"
+        .SaveAsSnippet => "Ctrl+S"
+        .IgnoreSource | .ClearUnpinned => ""
+    }
+}
+
+pub fn clip_actions(pinned: bool, image: bool, image_text: bool, has_source: bool) -> Vec<ClipAction> {
+    let actions: Vec<ClipAction> = [.Paste, .Copy]
+    if image_text { actions.push(.CopyImageText) }
+    actions.push(.TogglePin)
+    actions.push(.SetLabel)
+    if pinned { actions.push(.MovePinUp); actions.push(.MovePinDown) }
+    if !image { actions.push(.SaveAsSnippet) }
+    actions.push(.Delete)
+    if has_source { actions.push(.IgnoreSource) }
+    actions.push(.ClearUnpinned)
+    actions
+}
+
+fn has_space(t: str) -> bool {
+    for c in t.chars() { if std.text.is_whitespace(c) { return true } }
+    false
+}
+
+fn is_link(t: str) -> bool {
+    if t.len() < 7u64 || has_space(t) { return false }
+    let head: str = cut(t, 0u64, t.floor_char_boundary(8u64))
+    let lower = std.text.ascii_lower_str(head)
+    for scheme in ["https://", "http://", "ftp://", "mailto:"] {
+        if lower.starts_with(scheme) && t.len() > scheme.len() { return true }
+    }
+    lower.starts_with("www.")
+}
+
+fn hex_digit(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u32()) }
+    let l = std.text.ascii_lower(b)
+    if l >= 'a' && l <= 'f' { .Some((l - 'a').to_u32() + 10u32) } else { .None }
+}
+
+/// `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa` and `rgb(r, g, b)`, as `0xRRGGBB`.
+pub fn parse_color(text: str) -> Option<u32> {
+    let t: view str = text.trim_view()
+    if t.starts_with("#") {
+        let digits: Vec<u32> = []
+        if t.len() > 9u64 { return .None }
+        for i in 1u64..t.len() {
+            let .Some(d) = hex_digit(t.byte(i)) else { return .None }
+            digits.push(d)
+        }
+        let n = digits.len()
+        if n == 3u64 || n == 4u64 { return .Some((digits[0] * 17u32) * 65536u32 + (digits[1] * 17u32) * 256u32 + digits[2] * 17u32) }
+        if n == 6u64 || n == 8u64 {
+            let value: u32 = 0u32
+            for i in 0u64..6u64 { value = value * 16u32 + digits[i] }
+            return .Some(value)
+        }
+        return .None
+    }
+    if !t.starts_with("rgb(") || !t.ends_with(")") { return .None }
+    let value: u32 = 0u32
+    let count: u64 = 0u64
+    let inner = cut(t, 4u64, t.len() - 1u64)
+    for part in inner.split(",") {
+        let n = std.num.parse_u64(part.trim()) ?? 256u64
+        if n > 255u64 { return .None }
+        if count < 3u64 { value = value * 256u32 + n.to_u32() }
+        count += 1u64
+    }
+    if count == 3u64 { .Some(value) } else { .None }
+}
+
+const CODE_STARTS: [str; 22] = ["fn ", "pub ", "let ", "const ", "var ", "import ", "from ", "def ", "class ", "function ", "return ", "if (", "for (", "while (", "#include", "SELECT ", "select ", "</", "<div", "<?xml", "<!DOCTYPE", "$ "]
+
+/// Prose rarely ends its lines in `;` or `{`.
+fn looks_like_code(t: str) -> bool {
+    let lines: u64 = 0u64
+    let hits: u64 = 0u64
+    let at: u64 = 0u64
+    let bytes: [u8] = t
+    while at < bytes.len() && lines < 40u64 {
+        let start = at
+        let end = std.bytes.next_line(bytes, mut at)
+        let raw: view str = t[start..end]
+        let line: view str = raw.trim_view()
+        if line.len() == 0u64 { continue }
+        lines += 1u64
+        let last = line.byte(line.len() - 1u64)
+        let marked = last == ';' || last == '{' || last == '}' || line.ends_with("=>") || line.ends_with("/>") || line.starts_with("//") || (line.starts_with("\"") && line.contains("\":"))
+        if !marked && has_code_symbol(line) {
+            for start in CODE_STARTS { if line.starts_with(start) { marked = true; break } }
+        }
+        if marked { hits += 1u64 }
+    }
+    hits > 0u64 && hits * 3u64 >= lines
+}
+
+fn has_code_symbol(line: str) -> bool {
+    let symbols: [u8] = "()={};<>*:\"'"
+    for i in 0u64..line.len() { for s in symbols { if line.byte(i) == s { return true } } }
+    false
+}
+
+// ---- Web ----
+
+pub struct WebPage { title: str, url: str }
+
+pub const ENGINES: [str; 4] = ["Google", "DuckDuckGo", "Bing", "Brave"]
+const ENGINE_URLS: [str; 4] = ["https://www.google.com/search?q=", "https://duckduckgo.com/?q=", "https://www.bing.com/search?q=", "https://search.brave.com/search?q="]
+
+pub fn engine_named(name: str) -> u64 {
+    for i in 0u64..4u64 { if ENGINES[i] == name { return i } }
+    0u64
+}
+
+/// Endings that make a word an address. Many others are also file extensions or plain words.
+const DOMAINS: [str; 24] = ["ai", "app", "blog", "cat", "cloud", "co", "com", "de", "dev", "edu", "es", "eu", "fr", "gg", "gov", "info", "io", "it", "me", "net", "org", "tv", "uk", "us"]
+
+/// The pages for a query: itself when it is an address, and always a search for it.
+pub fn web_pages(text: str, engine: u64) -> Vec<WebPage> {
+    let query = text.trim()
+    let pages: Vec<WebPage> = []
+    if query.len() == 0u64 { return pages }
+    if address(query) is .Some(url) { pages.push(WebPage { title: "Open $query", url: url.clone() }) }
+    pages.push(WebPage { title: "Search ${ENGINES[engine]} for “$query”", url: "${ENGINE_URLS[engine]}${encoded(query)}" })
+    pages
+}
+
+fn host_label(t: str) -> bool {
+    if t.len() == 0u64 { return false }
+    for c in t.chars() { if !std.text.is_alphanumeric(c) && c != 45u32 { return false } }
+    true
+}
+
+pub fn address(query: str) -> Option<str> {
+    for c in query.chars() {
+        let n: u32 = c
+        if std.text.is_whitespace(c) || n < 32u32 || n == 127u32 || n == 34u32 || n == 92u32 { return .None }
+    }
+    let lower = std.text.ascii_lower_str(query)
+    for scheme in ["https://", "http://"] {
+        if lower.starts_with(scheme) && lower.len() > scheme.len() {
+            for c in lower[scheme.len()..lower.len()].chars() {
+                if std.text.is_alphanumeric(c) { return .Some(query.clone()) }
+                break
+            }
+        }
+    }
+    let end = lower.len()
+    for i in 0u64..lower.len() {
+        let b = lower.byte(i)
+        if b == '/' || b == '?' || b == '#' { end = i; break }
+    }
+    let name = cut(lower, 0u64, end)
+    let colon = name.find(":") ?? name.len()
+    if colon < name.len() {
+        let port = std.num.parse_u64(cut(name, colon + 1u64, name.len())) ?? 65536u64
+        if port > 65535u64 { return .None }
+        name = cut(name, 0u64, colon)
+    }
+    // Servers on this computer rarely have a certificate.
+    if name == "localhost" { return .Some("http://$query") }
+    let labels = name.split(".")
+    if labels.len() < 2u64 { return .None }
+    for l in labels { if !host_label(l) { return .None } }
+    for d in DOMAINS { if labels[labels.len() - 1u64] == d { return .Some("https://$query") } }
+    .None
+}
+
+fn encoded(text: str) -> str {
+    let out = std.text.Builder.new()
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '-' || b == '.' || b == '_' || b == '~' { out.push_byte(b) }
+        else { out.push_str("%"); out.push_hex(b.to_u64(), 2u64, .Upper) }
+    }
+    out.finish()
+}
+
+// ---- Settings, snippets and files ----
+
+@derive(Copy, Eq) pub enum SettingAction { ChangeShortcut, ResetShortcut, SearchWith(u64), TurnUpdatesOn, TurnUpdatesOff, CheckNow, OpenDownload, RecordAgain }
+
+pub fn SettingAction.label(a: SettingAction) -> str {
+    match a {
+        .ChangeShortcut => "Change Shortcut"
+        .ResetShortcut => "Reset to Alt+Space"
+        .SearchWith(i) => "Use ${ENGINES[i]}"
+        .TurnUpdatesOn => "Turn On"
+        .TurnUpdatesOff => "Turn Off"
+        .CheckNow => "Check Now"
+        .OpenDownload => "Open Download Page"
+        .RecordAgain => "Record Again"
+    }
+}
+
+/// `major.minor.patch`, with or without a leading `v`, as one number. Anything else is not a release.
+fn version_number(version: str) -> Option<u64> {
+    let bare = cut(version, if version.starts_with("v") { 1u64 } else { 0u64 }, version.len())
+    let parts = bare.split(".")
+    if parts.len() != 3u64 { return .None }
+    let number: u64 = 0u64
+    for p in parts {
+        if p.len() == 0u64 || p.len() > 6u64 { return .None }
+        for i in 0u64..p.len() { if !std.text.is_ascii_digit(p.byte(i)) { return .None } }
+        number = number * 1000000u64 + (std.num.parse_u64(p) ?? 0u64)
+    }
+    .Some(number)
+}
+
+pub fn release_version(tag: str) -> Option<str> {
+    let .Some(n) = version_number(tag) else { return .None }
+    .Some("${n / 1000000000000u64}.${n / 1000000u64 % 1000000u64}.${n % 1000000u64}")
+}
+
+pub fn is_newer(candidate: str, current: str) -> bool {
+    if version_number(candidate) is .Some(a) && version_number(current) is .Some(b) { a > b } else { false }
+}
+
+@derive(Copy, Eq) pub enum SnippetAction { Paste, Copy, Edit, New, Delete }
+pub fn snippet_actions() -> Vec<SnippetAction> { [.Paste, .Copy, .Edit, .New, .Delete] }
+pub fn SnippetAction.label(a: SnippetAction) -> str {
+    match a { .Paste => "Paste", .Copy => "Copy", .Edit => "Edit", .New => "New Snippet", .Delete => "Delete" }
+}
+pub fn SnippetAction.shortcut(a: SnippetAction) -> str {
+    match a { .Paste => "Enter", .Copy => "Ctrl+C", .Edit => "Ctrl+E", .New => "Ctrl+N", .Delete => "Ctrl+D" }
+}
+
+@derive(Copy, Eq) pub enum FileAction { Open, ShowInExplorer, CopyPath }
+pub fn file_actions() -> Vec<FileAction> { [.Open, .ShowInExplorer, .CopyPath] }
+pub fn FileAction.label(a: FileAction) -> str {
+    match a { .Open => "Open", .ShowInExplorer => "Show in Explorer", .CopyPath => "Copy Path" }
+}
+pub fn FileAction.shortcut(a: FileAction) -> str {
+    match a { .Open => "Enter", .ShowInExplorer => "Ctrl+Shift+F", .CopyPath => "Ctrl+C" }
+}

@@ -1,0 +1,209 @@
+/// File search through the index that Windows Search already keeps.
+namespace vein
+
+const PATH_UNITS: u64 = 1024u64
+/// Status of the path, of the attributes and of the date, attributes, date and path.
+const ROW_BYTES: u64 = 24u64 + PATH_UNITS * 2u64
+const ROWS_PER_READ: u64 = 64u64
+
+/// An open connection to the index, on the thread that opened it.
+pub struct FileIndex { session: u64 }
+
+pub struct SearchError { code: i32 }
+
+fn fine(code: i32) fails { SearchError } { if code < 0i32 { fail SearchError { code } } }
+
+pub fn SearchError.text(e: SearchError) -> str { "Windows Search is not available: error ${hex4(e.code.to_u32() >> 16u32)}${hex4(e.code.to_u32() & 65535u32)}" }
+
+pub fn FileIndex.open() -> FileIndex needs { Win, Mem, Com, Ole } fails { SearchError } {
+    let source: [u64; 1] = [0u64]
+    fine(Ole.make(guid("9e175b8b-f52a-11d8-b9a5-505054503030"), 0u64, 1u32, guid("0c733a8b-2a1c-11ce-ade5-00aa0044773d"), mut source))?
+    defer release(source[0])
+    fine(Com.plain(slot(source[0], 3u64), source[0]))?
+    let maker = as_interface(source[0], guid("0c733a5d-2a1c-11ce-ade5-00aa0044773d"))
+    if maker == 0u64 { fail SearchError { code: -1i32 } }
+    defer release(maker)
+    let session: [u64; 1] = [0u64]
+    fine(Com.open(slot(maker, 3u64), maker, 0u64, guid("0c733a1d-2a1c-11ce-ade5-00aa0044773d"), mut session))?
+    FileIndex { session: session[0] }
+}
+
+pub fn FileIndex.close(x: FileIndex) needs { Mem, Com } { release(x.session) }
+
+/// Files whose name has every word of the query, last changed first. With no words, the last ones.
+pub fn FileIndex.search(x: FileIndex, query: str, limit: u64) -> Vec<FileEntry> needs { Mem, Com } fails { SearchError } {
+    let command: [u64; 1] = [0u64]
+    fine(Com.open(slot(x.session, 3u64), x.session, 0u64, guid("0c733a27-2a1c-11ce-ade5-00aa0044773d"), mut command))?
+    defer release(command[0])
+    fine(Com.say(slot(command[0], 7u64), command[0], guid("c8b521fb-5cf3-11ce-ade5-00aa0044773d"), wide(statement(query, limit)).view_of()))?
+    let rowset: [u64; 1] = [0u64]
+    fine(Com.run(slot(command[0], 4u64), command[0], 0u64, guid("0c733a7c-2a1c-11ce-ade5-00aa0044773d"), 0u64, 0u64, mut rowset))?
+    if rowset[0] == 0u64 { return [] }
+    defer release(rowset[0])
+    read_rows(rowset[0])?
+}
+
+/// Where a column goes in a row, and what kind of value it is.
+fn binding(column: u64, value: u64, status: u64, kind: u64) -> [u64; 11] {
+    [column, value, 0u64, status, 0u64, 0u64, 0u64, 5u64, 0u64, PATH_UNITS * 2u64, kind << 32u32]
+}
+
+fn read_rows(rowset: u64) -> Vec<FileEntry> needs { Mem, Com } fails { SearchError } {
+    let reader = as_interface(rowset, guid("0c733a8c-2a1c-11ce-ade5-00aa0044773d"))
+    if reader == 0u64 { fail SearchError { code: -1i32 } }
+    defer release(reader)
+    let bindings: Vec<u64> = []
+    for b in [binding(1u64, 24u64, 0u64, 130u64), binding(2u64, 12u64, 4u64, 19u64), binding(3u64, 16u64, 8u64, 64u64)] { for word in b { bindings.push(word) } }
+    let handle: [u64; 1] = [0u64]
+    fine(Com.accessor(slot(reader, 4u64), reader, 2u32, 3u64, bindings.view_of(), ROW_BYTES, mut handle, 0u64))?
+    let found = read_all(rowset, handle[0])
+    let _ = Com.drop_accessor(slot(reader, 6u64), reader, handle[0], 0u64)
+    found?
+}
+
+fn read_all(rowset: u64, accessor: u64) -> Result<Vec<FileEntry>, SearchError> needs { Mem, Com } {
+    let files: Vec<FileEntry> = []
+    let handles: Vec<u64> = Vec.filled(ROWS_PER_READ, 0u64)
+    let place: [u64; 1] = [Mem.address64(handles.view_of(), handles.view_of(), 0u64)]
+    let row: Vec<u8> = Vec.filled(ROW_BYTES, 0u8)
+    loop {
+        let got: [u64; 1] = [0u64]
+        let code = Com.rows(slot(rowset, 5u64), rowset, 0u64, 0i64, ROWS_PER_READ.to_i64(), mut got, place)
+        if code < 0i32 { return .Err(SearchError { code }) }
+        if got[0] == 0u64 { return .Ok(files) }
+        // Windows wrote the handles through their address.
+        let rows: Vec<u64> = Vec.filled(ROWS_PER_READ, 0u64)
+        let _ = Mem.read64(mut rows.view_of_mut(), place[0], got[0] * 8u64)
+        let failed: i32 = 0i32
+        for i in 0u64..got[0] {
+            let code = Com.row(slot(rowset, 4u64), rowset, rows[i], accessor, mut row.view_of_mut())
+            if code < 0i32 { failed = code; break }
+            if entry_of(row.view_of()) is .Some(f) { files.push(FileEntry { path: f.path.clone(), is_folder: f.is_folder, modified: f.modified }) }
+        }
+        let _ = Com.drop_rows(slot(rowset, 6u64), rowset, got[0], rows.view_of(), 0u64, 0u64, 0u64)
+        if failed < 0i32 { return .Err(SearchError { code: failed }) }
+        if handles.len() == 0u64 { return .Ok(files) }
+    }
+}
+
+fn number(b: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0u64
+    for i in 0u64..n { v = v | (b[at + i].to_u64() << (i * 8u64).to_u32()) }
+    v
+}
+
+/// The file of a row, unless it is hidden or its path did not fit.
+fn entry_of(row: [u8]) -> Option<FileEntry> {
+    let attributes = if number(row, 4u64, 4u64) == 0u64 { number(row, 12u64, 4u64) } else { 0u64 }
+    if number(row, 0u64, 4u64) != 0u64 || (attributes & 6u64) != 0u64 { return .None }
+    let units: Vec<u16> = []
+    for i in 0u64..PATH_UNITS { let u = number(row, 24u64 + i * 2u64, 2u64).to_u16(); if u == 0u16 { break }; units.push(u) }
+    let url = narrow(units.view_of())
+    if !url.starts_with("file:") { return .None }
+    let from: u64 = 5u64
+    while from < url.len() && url.byte(from) == 47u8 { from += 1u64 }
+    let ticks = number(row, 16u64, 8u64).to_i64()
+    .Some(FileEntry { path: cut(url, from, url.len()).replace("/", "\\"), is_folder: (attributes & 16u64) != 0u64, modified: if number(row, 8u64, 4u64) == 0u64 { ticks / 10000i64 - 11644473600000i64 } else { 0i64 } })
+}
+
+fn statement(query: str, limit: u64) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("SELECT TOP $limit System.ItemUrl, System.FileAttributes, System.DateModified FROM SystemIndex WHERE SCOPE='file:'")
+    if query.trim().len() == 0u64 { out.push_str(" AND System.ItemType <> 'Directory'") }
+    for word in words_of(query) {
+        out.push_str(" AND System.FileName LIKE '%")
+        for c in word.chars() {
+            let n: u32 = c
+            if n == 39u32 { out.push_str("''") } else if n == 37u32 || n == 95u32 || n == 91u32 { out.push_str("["); out.push_char(c); out.push_str("]") } else { out.push_char(c) }
+        }
+        out.push_str("%'")
+    }
+    out.push_str(" ORDER BY System.DateModified DESC")
+    out.finish()
+}
+
+fn words_of(text: str) -> Vec<str> {
+    let words: Vec<str> = []
+    for w in text.replace("\t", " ").split(" ") { if w.len() > 0u64 { words.push(w.clone()) } }
+    words
+}
+
+@derive(Eq, Ord) struct FileKey { rank: u64, at: u64 }
+
+/// Best matches first. Equally good ones keep their order, which is last changed first.
+pub fn rank_files(query: str, files: Vec<FileEntry>, limit: u64) -> Vec<FileEntry> {
+    let wanted = std.text.lower(query.trim())
+    let keys: Vec<FileKey> = []
+    for i in 0u64..files.len() {
+        let path: view str = files[i].path
+        if path.contains("\\AppData\\") || path.contains("\\Start Menu\\") { continue }
+        let name = std.text.lower(file_name(path))
+        // Settings and shortcuts change by themselves; nobody looks for them as recent files.
+        if wanted.len() == 0u64 { if !name.starts_with(".") && (files[i].is_folder || !name.ends_with(".lnk")) { keys.push(FileKey { rank: 0u64, at: i }) } }
+        else { keys.push(FileKey { rank: match_rank(wanted, name), at: i }) }
+    }
+    keys.sort()
+    let out: Vec<FileEntry> = []
+    for k in keys { if out.len() < limit { out.push(FileEntry { path: files[k.at].path.clone(), is_folder: files[k.at].is_folder, modified: files[k.at].modified }) } }
+    out
+}
+
+fn match_rank(query: str, name: str) -> u64 {
+    let stem = name.len()
+    for i in 0u64..name.len() { if name.byte(i) == 46u8 { stem = i } }
+    if name == query || cut(name, 0u64, stem) == query { return 0u64 }
+    if name.starts_with(query) { return 1u64 }
+    for word in words_of(query) { if !starts_a_word(word, name) { return 3u64 } }
+    2u64
+}
+
+fn starts_a_word(word: str, name: str) -> bool {
+    let before: u32 = 32u32
+    let at: u64 = 0u64
+    for c in name.chars() {
+        if name[at..name.len()].starts_with(word) && !(before >= 128u32 || (before >= 48u32 && before <= 57u32) || (before >= 97u32 && before <= 122u32)) { return true }
+        let n: u32 = c
+        before = n
+        at += std.text.from_scalar(n).len()
+    }
+    false
+}
+
+pub fn serve_files(k: Lanes) needs { Win, Mem, Com, Ole } {
+    let _ = Win.com_start(0u64, 2u32)
+    let index: Option<FileIndex> = .None
+    loop {
+        let job = try { k.files.recv()? } catch { _ => break }
+        // Typing is faster than searching: skip to the last request.
+        loop { let more = k.files.try_recv(); if move more is .Ok(later) { job = move later } else { break } }
+        match move job {
+            .Release => { if index is .Some(x) { x.close() }; index = .None }
+            .Search(query) => {
+                let reused = !(index is .None)
+                let found = search_files(mut index, query)
+                // Windows restarts the service now and then, which breaks an open connection.
+                if reused && found is .Err(_) { found = search_files(mut index, query) }
+                match move found { .Ok(files) => k.tell(.Files(query.clone(), move files, "")), .Err(e) => k.tell(.Files(query.clone(), [], e.text())) }
+            }
+        }
+    }
+    if index is .Some(x) { x.close() }
+    Win.com_end()
+}
+
+fn search_files(mut index: Option<FileIndex>, query: str) -> Result<Vec<FileEntry>, SearchError> needs { Win, Mem, Com, Ole } {
+    try {
+        if index is .None { index = .Some(FileIndex.open()?) }
+        let .Some(x) = index else { return .Err(SearchError { code: -1i32 }) }
+        .Ok(rank_files(query, x.search(query, 300u64)?, 100u64))
+    } catch { e => { if index is .Some(x) { x.close() }; index = .None; .Err(e) } }
+}
+
+test "files: closer names come first and ties keep the newest first" {
+    let files: Vec<FileEntry> = []
+    for name in ["my-reports.txt", "subreport.txt", "Report 2.txt", "Report 1.txt", "REPORT.docx"] { files.push(FileEntry { path: "C:\\a\\$name", is_folder: false, modified: 0i64 }) }
+    let names: Vec<str> = []
+    for f in rank_files("report", files, 10u64) { names.push(file_name(f.path)) }
+    assert names == ["REPORT.docx", "Report 2.txt", "Report 1.txt", "my-reports.txt", "subreport.txt"]
+    assert statement("a' OR 'b", 5u64).contains("LIKE '%a''%' AND System.FileName LIKE '%OR%'") && statement("100%_[a]", 5u64).contains("100[%][_][[]a]")
+}

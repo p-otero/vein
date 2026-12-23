@@ -1,0 +1,533 @@
+/// Reads the outlines of Geist and turns them into pixels.
+///
+/// Windows needs some 40 ms to prepare a font it has never seen. Drawing the letters here takes
+/// a fraction of a millisecond, and only the characters that Geist lacks go through Windows.
+namespace vein
+
+pub const REGULAR: u32 = 0u32
+pub const MEDIUM: u32 = 1u32
+pub const MONO: u32 = 2u32
+/// Geist and Geist Mono share these measures, in thousandths of the size.
+const ASCENT: f32 = 1.005
+const DESCENT: f32 = 0.295
+
+@derive(Copy) pub struct Style { face: u32, size: f32, line: f32 }
+pub const BODY: Style = Style { face: REGULAR, size: 13.0, line: 18.0 }
+pub const BODY_TALL: Style = Style { face: REGULAR, size: 13.0, line: 20.0 }
+pub const STRONG: Style = Style { face: MEDIUM, size: 13.0, line: 18.0 }
+pub const CAPTION: Style = Style { face: REGULAR, size: 12.0, line: 16.0 }
+pub const LABEL: Style = Style { face: MEDIUM, size: 12.0, line: 16.0 }
+pub const ENTRY: Style = Style { face: REGULAR, size: 14.0, line: 20.0 }
+pub const CODE: Style = Style { face: MONO, size: 12.0, line: 18.0 }
+pub const KEY: Style = Style { face: MEDIUM, size: 11.0, line: 14.0 }
+
+/// Where the tables of a font start.
+@derive(Copy) struct Tables { cmap: u64, glyf: u64, loca: u64, hmtx: u64, metrics: u64, kern: [u64; 4], lookups: [u64; 4], kerns: u64, liga: u64 }
+
+@derive(Copy) pub struct Glyph { width: i32, height: i32, left: i32, top: i32, at: u64, advance: f32 }
+
+pub struct Fonts {
+    tables: Vec<Tables>
+    glyphs: Map<u64, Glyph> = Map.new()
+    /// How strongly each pixel of the cached glyphs is painted, one after the other.
+    masks: Vec<u8> = []
+    kerning: Map<u64, i32> = Map.new()
+    area: Vec<f32> = []
+}
+
+fn u16_at(d: [u8], at: u64) -> u64 { d[at].to_u64() * 256u64 + d[at + 1u64].to_u64() }
+fn i16_at(d: [u8], at: u64) -> i64 { let v = u16_at(d, at).to_i64(); if v >= 32768i64 { v - 65536i64 } else { v } }
+fn u32_at(d: [u8], at: u64) -> u64 { u16_at(d, at) * 65536u64 + u16_at(d, at + 2u64) }
+
+fn table(d: [u8], tag: str) -> u64 {
+    for i in 0u64..u16_at(d, 4u64) {
+        let at = 12u64 + i * 16u64
+        if d[at] == tag.byte(0u64) && d[at + 1u64] == tag.byte(1u64) && d[at + 2u64] == tag.byte(2u64) && d[at + 3u64] == tag.byte(3u64) { return u32_at(d, at + 8u64) }
+    }
+    0u64
+}
+
+fn tables_of(d: [u8]) -> Tables {
+    let kern: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let lookups: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let kerns: u64 = 0u64
+    let gpos = table(d, "GPOS")
+    if gpos > 0u64 {
+        let list = gpos + u16_at(d, gpos + 8u64)
+        for i in 0u64..u16_at(d, list) {
+            let lookup = list + u16_at(d, list + 2u64 + i * 2u64)
+            // Type 2 moves pairs of letters. The others place accents.
+            if u16_at(d, lookup) != 2u64 { continue }
+            for s in 0u64..u16_at(d, lookup + 4u64) {
+                if kerns < 4u64 { kern[kerns] = lookup + u16_at(d, lookup + 6u64 + s * 2u64); lookups[kerns] = i; kerns += 1u64 }
+            }
+        }
+    }
+    let gsub = table(d, "GSUB")
+    let liga: u64 = 0u64
+    let features = gsub + u16_at(d, gsub + 6u64)
+    for i in 0u64..u16_at(d, features) {
+        let record = features + 2u64 + i * 6u64
+        if u32_at(d, record) != 1818847073u64 { continue }
+        let list = gsub + u16_at(d, gsub + 8u64)
+        let lookup = list + u16_at(d, list + 2u64 + u16_at(d, features + u16_at(d, record + 4u64) + 4u64) * 2u64)
+        if u16_at(d, lookup) == 4u64 { liga = lookup + u16_at(d, lookup + 6u64) }
+    }
+    let cmap = table(d, "cmap")
+    Tables { cmap: cmap + u32_at(d, cmap + 8u64), glyf: table(d, "glyf"), loca: table(d, "loca"), hmtx: table(d, "hmtx"), metrics: u16_at(d, table(d, "hhea") + 34u64), kern, lookups, kerns, liga }
+}
+
+pub fn Fonts.new() -> Fonts { Fonts { tables: [tables_of(GEIST_REGULAR), tables_of(GEIST_MEDIUM), tables_of(GEIST_MONO)] } }
+
+/// The glyph of a character, or zero when the font lacks it.
+pub fn Fonts.glyph_of(f: Fonts, face: u32, c: u32) -> u32 {
+    let at = f.tables[face.to_u64()].cmap
+    match face { 0u32 => glyph_in(GEIST_REGULAR, at, c), 1u32 => glyph_in(GEIST_MEDIUM, at, c), _ => glyph_in(GEIST_MONO, at, c) }
+}
+
+fn glyph_in(d: [u8], at: u64, c: u32) -> u32 {
+    if c > 65535u32 { return 0u32 }
+    let code = c.to_u64()
+    let twice = u16_at(d, at + 6u64)
+    let ends = at + 14u64
+    let starts = ends + twice + 2u64
+    let low: u64 = 0u64
+    let high = twice / 2u64
+    while low < high {
+        let mid = (low + high) / 2u64
+        if u16_at(d, ends + mid * 2u64) < code { low = mid + 1u64 } else { high = mid }
+    }
+    if low * 2u64 >= twice { return 0u32 }
+    let start = u16_at(d, starts + low * 2u64)
+    if start > code { return 0u32 }
+    let delta = u16_at(d, starts + twice + low * 2u64)
+    let range_at = starts + twice * 2u64 + low * 2u64
+    let range = u16_at(d, range_at)
+    if range == 0u64 { return ((code + delta) % 65536u64).to_u32() }
+    let glyph = u16_at(d, range_at + range + (code - start) * 2u64)
+    if glyph == 0u64 { 0u32 } else { ((glyph + delta) % 65536u64).to_u32() }
+}
+
+/// In thousandths of the size.
+pub fn Fonts.advance(f: Fonts, face: u32, glyph: u32) -> i32 {
+    let t = f.tables[face.to_u64()]
+    let i = std.num.min(glyph.to_u64(), t.metrics - 1u64)
+    let at = t.hmtx + i * 4u64
+    match face { 0u32 => u16_at(GEIST_REGULAR, at), 1u32 => u16_at(GEIST_MEDIUM, at), _ => u16_at(GEIST_MONO, at) }.to_i32()
+}
+
+/// Position of a glyph in a coverage table.
+fn covered(d: [u8], at: u64, glyph: u64) -> Option<u64> {
+    let low: u64 = 0u64
+    let high = u16_at(d, at + 2u64)
+    if u16_at(d, at) == 1u64 {
+        while low < high {
+            let mid = (low + high) / 2u64
+            let g = u16_at(d, at + 4u64 + mid * 2u64)
+            if g == glyph { return .Some(mid) }
+            if g < glyph { low = mid + 1u64 } else { high = mid }
+        }
+        return .None
+    }
+    while low < high {
+        let mid = (low + high) / 2u64
+        let r = at + 4u64 + mid * 6u64
+        if u16_at(d, r + 2u64) < glyph { low = mid + 1u64 }
+        else if u16_at(d, r) > glyph { high = mid }
+        else { return .Some(u16_at(d, r + 4u64) + glyph - u16_at(d, r)) }
+    }
+    .None
+}
+
+fn class_of(d: [u8], at: u64, glyph: u64) -> u64 {
+    if u16_at(d, at) == 1u64 {
+        let first = u16_at(d, at + 2u64)
+        if glyph < first || glyph >= first + u16_at(d, at + 4u64) { return 0u64 }
+        return u16_at(d, at + 6u64 + (glyph - first) * 2u64)
+    }
+    let low: u64 = 0u64
+    let high = u16_at(d, at + 2u64)
+    while low < high {
+        let mid = (low + high) / 2u64
+        let r = at + 4u64 + mid * 6u64
+        if u16_at(d, r + 2u64) < glyph { low = mid + 1u64 }
+        else if u16_at(d, r) > glyph { high = mid }
+        else { return u16_at(d, r + 4u64) }
+    }
+    0u64
+}
+
+fn bits_of(v: u64) -> u64 {
+    let n: u64 = 0u64
+    let x = v
+    while x > 0u64 { n += x & 1u64; x = x >> 1u64 }
+    n
+}
+
+/// How much closer together two letters go, from one table of pairs.
+fn pair(d: [u8], at: u64, left: u64, right: u64) -> Option<i64> {
+    let .Some(index) = covered(d, at + u16_at(d, at + 2u64), left) else { return .None }
+    let format1 = u16_at(d, at + 4u64)
+    let size1 = bits_of(format1)
+    let size2 = bits_of(u16_at(d, at + 6u64))
+    if (format1 & 4u64) == 0u64 { return .None }
+    // The advance comes after the horizontal and vertical positions, when they are there.
+    let offset = bits_of(format1 & 3u64) * 2u64
+    if u16_at(d, at) == 1u64 {
+        let set = at + u16_at(d, at + 10u64 + index * 2u64)
+        let step = 2u64 + (size1 + size2) * 2u64
+        let low: u64 = 0u64
+        let high = u16_at(d, set)
+        while low < high {
+            let mid = (low + high) / 2u64
+            let r = set + 2u64 + mid * step
+            let g = u16_at(d, r)
+            if g == right { return .Some(i16_at(d, r + 2u64 + offset)) }
+            if g < right { low = mid + 1u64 } else { high = mid }
+        }
+        return .None
+    }
+    let row = class_of(d, at + u16_at(d, at + 8u64), left)
+    let column = class_of(d, at + u16_at(d, at + 10u64), right)
+    let columns = u16_at(d, at + 14u64)
+    .Some(i16_at(d, at + 16u64 + (row * columns + column) * (size1 + size2) * 2u64 + offset))
+}
+
+fn kern_in(d: [u8], t: Tables, left: u32, right: u32) -> i32 {
+    // Every group of tables adds something: the one of its first table that knows the pair.
+    let total: i32 = 0i32
+    let done: u64 = 99u64
+    for i in 0u64..t.kerns {
+        if t.lookups[i] == done { continue }
+        if pair(d, t.kern[i], left.to_u64(), right.to_u64()) is .Some(v) { total += v.to_i32(); done = t.lookups[i] }
+    }
+    total
+}
+
+fn Fonts.kern(mut f: Fonts, face: u32, left: u32, right: u32) -> i32 {
+    let t = f.tables[face.to_u64()]
+    if t.kerns == 0u64 || left == 0u32 || right == 0u32 { return 0i32 }
+    let key = (face.to_u64() << 32u64) | (left.to_u64() << 16u64) | right.to_u64()
+    if f.kerning.lookup(key) is .Some(known) { return known }
+    let found: i32 = match face { 0u32 => kern_in(GEIST_REGULAR, t, left, right), 1u32 => kern_in(GEIST_MEDIUM, t, left, right), _ => kern_in(GEIST_MONO, t, left, right) }
+    f.kerning.insert(key, found)
+    found
+}
+
+// ---- From outlines to pixels ----
+
+/// Add a line to a buffer in which each pixel ends up holding how much of it the shape covers,
+/// once the values of its row are added up from the left.
+fn line(mut a: [f32], w: u64, h: u64, ax: f32, ay: f32, bx: f32, by: f32) {
+    if ay == by { return }
+    let down = ay < by
+    let x0 = if down { ax } else { bx }
+    let y0 = if down { ay } else { by }
+    let y1 = if down { by } else { ay }
+    let slope = (bx - ax) / (by - ay)
+    let sign: f32 = if down { 1.0 } else { -1.0 }
+    let x = if y0 < 0.0 { x0 - y0 * slope } else { x0 }
+    let first = std.f32.max(y0, 0.0).to_u64()
+    let last = std.num.min(h, std.f32.ceil(std.f32.max(y1, 0.0)).to_u64())
+    for y in first..last {
+        let row = y * w
+        let fy = y.to_f32()
+        let dy = std.f32.min(fy + 1.0, y1) - std.f32.max(fy, y0)
+        let next = x + slope * dy
+        let d = dy * sign
+        let l = std.f32.max(std.f32.min(x, next), 0.0)
+        let r = std.f32.min(std.f32.max(std.f32.max(x, next), 0.0), w.to_f32() - 1.0)
+        let lf = std.f32.floor(l)
+        let li = lf.to_u64()
+        let rc = std.f32.ceil(r)
+        let ri = rc.to_u64()
+        if ri <= li + 1u64 {
+            let mid = 0.5 * (l + r) - lf
+            a[row + li] += d - d * mid
+            a[row + li + 1u64] += d * mid
+        } else {
+            let s = 1.0 / (r - l)
+            let lx = l - lf
+            let a0 = 0.5 * s * (1.0 - lx) * (1.0 - lx)
+            let rx = r - rc + 1.0
+            let am = 0.5 * s * rx * rx
+            a[row + li] += d * a0
+            if ri == li + 2u64 { a[row + li + 1u64] += d * (1.0 - a0 - am) }
+            else {
+                let a1 = s * (1.5 - lx)
+                a[row + li + 1u64] += d * (a1 - a0)
+                for xi in li + 2u64..ri - 1u64 { a[row + xi] += d * s }
+                let a2 = a1 + (ri - li - 3u64).to_f32() * s
+                a[row + ri - 1u64] += d * (1.0 - a2 - am)
+            }
+            a[row + ri] += d * am
+        }
+        x = next
+    }
+}
+
+fn curve(mut a: [f32], w: u64, h: u64, ax: f32, ay: f32, cx: f32, cy: f32, bx: f32, by: f32) {
+    let bend = std.f32.abs(ax - 2.0 * cx + bx) + std.f32.abs(ay - 2.0 * cy + by)
+    let steps = std.f32.clamp(std.f32.ceil(std.f32.sqrt(bend * 1.5)), 1.0, 16.0)
+    let px = ax
+    let py = ay
+    for i in 1u64..steps.to_u64() + 1u64 {
+        let t = i.to_f32() / steps
+        let u = 1.0 - t
+        let x = u * u * ax + 2.0 * u * t * cx + t * t * bx
+        let y = u * u * ay + 2.0 * u * t * cy + t * t * by
+        line(mut a, w, h, px, py, x, y)
+        px = x
+        py = y
+    }
+}
+
+/// How the points of an outline become pixels: `x' = xx·x + dx`, `y' = dy - yy·y`.
+@derive(Copy) struct Place { xx: f32, yy: f32, dx: f32, dy: f32 }
+
+fn glyph_start(d: [u8], t: Tables, glyph: u32) -> Option<u64> {
+    let i = t.loca + glyph.to_u64() * 2u64
+    let from = u16_at(d, i) * 2u64
+    if from == u16_at(d, i + 2u64) * 2u64 { .None } else { .Some(t.glyf + from) }
+}
+
+fn outline(d: [u8], t: Tables, glyph: u32, place: Place, depth: u32, mut a: [f32], w: u64, h: u64) {
+    let .Some(at) = glyph_start(d, t, glyph) else { return }
+    let contours = i16_at(d, at)
+    if contours < 0i64 {
+        if depth > 4u32 { return }
+        let p = at + 10u64
+        loop {
+            let flags = u16_at(d, p)
+            let part = u16_at(d, p + 2u64).to_u32()
+            p += 4u64
+            let ox: f32 = 0.0
+            let oy: f32 = 0.0
+            if (flags & 1u64) != 0u64 { ox = i16_at(d, p).to_f32(); oy = i16_at(d, p + 2u64).to_f32(); p += 4u64 }
+            else { ox = signed(d[p]); oy = signed(d[p + 1u64]); p += 2u64 }
+            let sx: f32 = 1.0
+            let sy: f32 = 1.0
+            if (flags & 8u64) != 0u64 { sx = i16_at(d, p).to_f32() / 16384.0; sy = sx; p += 2u64 }
+            else if (flags & 64u64) != 0u64 { sx = i16_at(d, p).to_f32() / 16384.0; sy = i16_at(d, p + 2u64).to_f32() / 16384.0; p += 4u64 }
+            else if (flags & 128u64) != 0u64 { sx = i16_at(d, p).to_f32() / 16384.0; sy = i16_at(d, p + 6u64).to_f32() / 16384.0; p += 8u64 }
+            outline(d, t, part, Place { xx: place.xx * sx, yy: place.yy * sy, dx: place.dx + place.xx * ox, dy: place.dy - place.yy * oy }, depth + 1u32, mut a, w, h)
+            if (flags & 32u64) == 0u64 { return }
+        }
+    }
+    let ends = at + 10u64
+    let count = u16_at(d, ends + (contours.to_u64() - 1u64) * 2u64) + 1u64
+    let p = ends + contours.to_u64() * 2u64
+    p += 2u64 + u16_at(d, p)
+    let flags: Vec<u8> = Vec.with_capacity(count)
+    while flags.len() < count {
+        let f = d[p]
+        p += 1u64
+        flags.push(f)
+        if (f & 8u8) != 0u8 { for _ in 0u64..d[p].to_u64() { flags.push(f) }; p += 1u64 }
+    }
+    let xs: Vec<f32> = Vec.with_capacity(count)
+    let ys: Vec<f32> = Vec.with_capacity(count)
+    let v: i64 = 0i64
+    for i in 0u64..count {
+        if (flags[i] & 2u8) != 0u8 { v += if (flags[i] & 16u8) != 0u8 { d[p].to_i64() } else { 0i64 - d[p].to_i64() }; p += 1u64 }
+        else if (flags[i] & 16u8) == 0u8 { v += i16_at(d, p); p += 2u64 }
+        xs.push(place.xx * v.to_f32() + place.dx)
+    }
+    v = 0i64
+    for i in 0u64..count {
+        if (flags[i] & 4u8) != 0u8 { v += if (flags[i] & 32u8) != 0u8 { d[p].to_i64() } else { 0i64 - d[p].to_i64() }; p += 1u64 }
+        else if (flags[i] & 32u8) == 0u8 { v += i16_at(d, p); p += 2u64 }
+        ys.push(place.dy - place.yy * v.to_f32())
+    }
+    let first: u64 = 0u64
+    for c in 0u64..contours.to_u64() {
+        let last = u16_at(d, ends + c * 2u64)
+        contour(xs.view_of()[first..last + 1u64], ys.view_of()[first..last + 1u64], flags.view_of()[first..last + 1u64], mut a, w, h)
+        first = last + 1u64
+    }
+}
+
+fn signed(b: u8) -> f32 { if b > 127u8 { b.to_f32() - 256.0 } else { b.to_f32() } }
+
+/// Points off the curve pull it; between two of them there is one on it that is not written down.
+fn contour(xs: [f32], ys: [f32], flags: [u8], mut a: [f32], w: u64, h: u64) {
+    let n = xs.len()
+    if n < 2u64 { return }
+    let start: u64 = n
+    for i in 0u64..n { if (flags[i] & 1u8) != 0u8 { start = i; break } }
+    let sx: f32 = 0.0
+    let sy: f32 = 0.0
+    if start < n { sx = xs[start]; sy = ys[start] } else { start = 0u64; sx = 0.5 * (xs[0u64] + xs[n - 1u64]); sy = 0.5 * (ys[0u64] + ys[n - 1u64]); start = n - 1u64 }
+    let px = sx
+    let py = sy
+    let held = false
+    let cx: f32 = 0.0
+    let cy: f32 = 0.0
+    for k in 1u64..n + 1u64 {
+        let i = (start + k) % n
+        let on = (flags[i] & 1u8) != 0u8
+        if on {
+            if held { curve(mut a, w, h, px, py, cx, cy, xs[i], ys[i]) } else { line(mut a, w, h, px, py, xs[i], ys[i]) }
+            px = xs[i]
+            py = ys[i]
+            held = false
+        } else {
+            if held {
+                let mx = 0.5 * (cx + xs[i])
+                let my = 0.5 * (cy + ys[i])
+                curve(mut a, w, h, px, py, cx, cy, mx, my)
+                px = mx
+                py = my
+            }
+            cx = xs[i]
+            cy = ys[i]
+            held = true
+        }
+    }
+    if held { curve(mut a, w, h, px, py, cx, cy, sx, sy) } else { line(mut a, w, h, px, py, sx, sy) }
+}
+
+/// The pixels of a glyph `size` pixels high, `quarter` fourths of a pixel to the right.
+fn Fonts.raster(mut f: Fonts, face: u32, glyph: u32, size: f32, quarter: u32) -> Glyph {
+    let key = (1u64 << 60u64) | (face.to_u64() << 56u64) | (quarter.to_u64() << 52u64) | ((size * 16.0).to_u64() << 32u64) | glyph.to_u64()
+    if f.glyphs.lookup(key) is .Some(known) { return known }
+    let t = f.tables[face.to_u64()]
+    let made = match face { 0u32 => raster_in(GEIST_REGULAR, t, glyph, size, quarter, mut f.area, mut f.masks), 1u32 => raster_in(GEIST_MEDIUM, t, glyph, size, quarter, mut f.area, mut f.masks), _ => raster_in(GEIST_MONO, t, glyph, size, quarter, mut f.area, mut f.masks) }
+    f.glyphs.insert(key, made)
+    made
+}
+
+fn raster_in(d: [u8], t: Tables, glyph: u32, size: f32, quarter: u32, mut area: Vec<f32>, mut masks: Vec<u8>) -> Glyph {
+    let made = Glyph { width: 0i32, height: 0i32, left: 0i32, top: 0i32, at: 0u64, advance: 0.0 }
+    if glyph_start(d, t, glyph) is .Some(at) {
+        let scale = size / 1000.0
+        let shift = quarter.to_f32() * 0.25
+        let left = std.f32.floor(i16_at(d, at + 2u64).to_f32() * scale + shift)
+        let bottom = std.f32.floor(i16_at(d, at + 4u64).to_f32() * scale)
+        let right = std.f32.ceil(i16_at(d, at + 6u64).to_f32() * scale + shift)
+        let top = std.f32.ceil(i16_at(d, at + 8u64).to_f32() * scale)
+        let w = (right - left).to_u64() + 2u64
+        let h = (top - bottom).to_u64() + 1u64
+        area.clear()
+        for _ in 0u64..w * h + 2u64 { area.push(0.0) }
+        outline(d, t, glyph, Place { xx: scale, yy: scale, dx: shift - left, dy: top }, 0u32, mut area.view_of_mut(), w, h)
+        made = Glyph { width: w.to_i32(), height: h.to_i32(), left: left.to_i32(), top: top.to_i32(), at: masks.len(), advance: 0.0 }
+        for y in 0u64..h {
+            let sum: f32 = 0.0
+            for x in 0u64..w {
+                sum += area[y * w + x]
+                masks.push((std.f32.min(std.f32.abs(sum), 1.0) * 255.0 + 0.5).to_u8())
+            }
+        }
+    }
+    made
+}
+
+/// A character that Geist lacks, drawn by Windows with whatever font has it.
+fn Fonts.borrowed(mut f: Fonts, c: u32, size: f32) -> Glyph needs { Win } {
+    let key = (2u64 << 60u64) | ((size * 16.0).to_u64() << 32u64) | c.to_u64()
+    if f.glyphs.lookup(key) is .Some(known) { return known }
+    let made = system_glyph(c, size, mut f.masks)
+    f.glyphs.insert(key, made)
+    made
+}
+
+fn linear(v: f32) -> f32 { if v <= 0.04045 { v / 12.92 } else { std.f32.pow((v + 0.055) / 1.055, 2.4) } }
+fn to_gamma(v: f32) -> f32 { if v <= 0.0031308 { v * 12.92 } else { 1.055 * std.f32.pow(v, 1.0 / 2.4) - 0.055 } }
+
+/// Which of the eight tables of `tones` corrects the text of a colour.
+pub fn tone_of(colour: u32) -> u64 { ((((colour >> 16u32) & 255u32) * 54u32 + ((colour >> 8u32) & 255u32) * 183u32 + (colour & 255u32) * 19u32) >> 13u32).to_u64() }
+
+/// Skia's correction of the weight of text for each brightness, set up as Chromium does in Windows:
+/// eight tables of 256 levels.
+pub fn tones() -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(2048u64)
+    for b in 0u32..8u32 {
+        let src = ((b << 5u32) | (b << 2u32) | (b >> 1u32)).to_f32() / 255.0
+        let dst = 1.0 - src
+        let light = linear(src)
+        let dark = linear(dst)
+        for i in 0u32..256u32 {
+            let raw = i.to_f32() / 255.0
+            let a = raw + (1.0 - raw) * dark * raw
+            let v = (to_gamma(light * a + (1.0 - a) * dark) - dst) / (src - dst)
+            out.push(std.f32.max(std.f32.min(255.0 * v + 0.5, 255.0), 0.0).to_u8())
+        }
+    }
+    out
+}
+
+// ---- Lines of text ----
+
+/// One character on its line: `x` in pixels from the start.
+@derive(Copy) pub struct Placed { glyph: u32, code: u32, x: f32, byte: u64 }
+
+pub struct Shaped { items: Vec<Placed>, width: f32 }
+
+fn is_invisible(c: u32) -> bool { c < 32u32 || (c >= 8203u32 && c <= 8207u32) || c == 65039u32 || c == 65279u32 || (c >= 127u32 && c < 160u32) }
+
+/// The glyph of the characters at `at` that the font draws joined, such as `->`, and where they end.
+fn Fonts.joined(f: Fonts, face: u32, text: str, at: u64, glyph: u32) -> Option<(u32, u64)> {
+    match face { 0u32 => joined_in(GEIST_REGULAR, f, face, text, at, glyph), 1u32 => joined_in(GEIST_MEDIUM, f, face, text, at, glyph), _ => joined_in(GEIST_MONO, f, face, text, at, glyph) }
+}
+
+fn joined_in(d: [u8], f: Fonts, face: u32, text: str, at: u64, glyph: u32) -> Option<(u32, u64)> {
+    let liga = f.tables[face.to_u64()].liga
+    if liga == 0u64 { return .None }
+    let .Some(i) = covered(d, liga + u16_at(d, liga + 2u64), glyph.to_u64()) else { return .None }
+    let set = liga + u16_at(d, liga + 6u64 + i * 2u64)
+    for n in 0u64..u16_at(d, set) {
+        let one = set + u16_at(d, set + 2u64 + n * 2u64)
+        let parts = u16_at(d, one + 2u64) - 1u64
+        let same: u64 = 0u64
+        // All of them are ASCII.
+        while same < parts && at + 1u64 + same < text.len() && f.glyph_of(face, text.byte(at + 1u64 + same).to_u32()).to_u64() == u16_at(d, one + 4u64 + same * 2u64) { same += 1u64 }
+        if same == parts { return .Some((u16_at(d, one).to_u32(), at + 1u64 + parts)) }
+    }
+    .None
+}
+
+/// Place the characters of a line. `size` is in pixels.
+pub fn Fonts.shape(mut f: Fonts, text: str, face: u32, size: f32) -> Shaped needs { Win } {
+    let scale = size / 1000.0
+    let items: Vec<Placed> = Vec.with_capacity(text.len())
+    let x: f32 = 0.0
+    let before: u32 = 0u32
+    let at: u64 = 0u64
+    while at < text.len() {
+        let c = text.scalar_at(at)
+        let next = at + std.text.scalar_len(text.byte(at))
+        if c == 9u32 {
+            // A tab goes to the next multiple of four spaces.
+            let stop = f.advance(face, f.glyph_of(face, 32u32)).to_f32() * scale * 4.0
+            items.push(Placed { glyph: 0u32, code: 0u32, x, byte: at })
+            x = (std.f32.floor(x / stop + 0.01) + 1.0) * stop
+            before = 0u32
+        } else if is_invisible(c) {
+            items.push(Placed { glyph: 0u32, code: 0u32, x, byte: at })
+        } else {
+            let glyph = f.glyph_of(face, c)
+            if glyph != 0u32 {
+                if before != 0u32 { x += f.kern(face, before, glyph).to_f32() * scale }
+                if f.joined(face, text, at, glyph) is .Some(one) {
+                    let step = f.advance(face, one.0).to_f32() * scale / (one.1 - at).to_f32()
+                    items.push(Placed { glyph: one.0, code: c, x, byte: at })
+                    // The caret still stops between its characters.
+                    for i in at + 1u64..one.1 { items.push(Placed { glyph: 0u32, code: 1u32, x: x + step * (i - at).to_f32(), byte: i }) }
+                    x += step * (one.1 - at).to_f32()
+                    before = one.0
+                    at = one.1
+                    continue
+                }
+                items.push(Placed { glyph, code: c, x, byte: at })
+                x += f.advance(face, glyph).to_f32() * scale
+            } else {
+                items.push(Placed { glyph: 0u32, code: c, x, byte: at })
+                x += f.borrowed(c, size).advance
+            }
+            before = glyph
+        }
+        at = next
+    }
+    Shaped { items: move items, width: x }
+}

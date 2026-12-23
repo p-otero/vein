@@ -1,0 +1,88 @@
+/// SQLite, through the one that comes with Windows (`winsqlite3.dll`).
+///
+/// Several processes can use the same file at once, which `bsqlite` does not allow on Windows,
+/// and the program does not have to carry an engine of its own.
+namespace vein
+
+pub shareable extern service Sql {
+    fn open(@ptr path: [u8], @ptr mut db: [u64], flags: i32, vfs: u64) -> i32 = "sqlite3_open_v2";
+    fn close(db: u64) -> i32 = "sqlite3_close_v2";
+    fn timeout(db: u64, ms: i32) -> i32 = "sqlite3_busy_timeout";
+    fn exec(db: u64, @ptr sql: [u8], each: u64, data: u64, error: u64) -> i32 = "sqlite3_exec";
+    fn prepare(db: u64, @ptr sql: [u8], n: i32, @ptr mut st: [u64], tail: u64) -> i32 = "sqlite3_prepare_v2";
+    fn bind_text(st: u64, i: i32, @ptr t: [u8], n: i32, how: i64) -> i32 = "sqlite3_bind_text";
+    fn bind_int(st: u64, i: i32, v: i64) -> i32 = "sqlite3_bind_int64";
+    fn step(st: u64) -> i32 = "sqlite3_step";
+    fn finish(st: u64) -> i32 = "sqlite3_finalize";
+    fn columns(st: u64) -> i32 = "sqlite3_column_count";
+    fn kind(st: u64, i: i32) -> i32 = "sqlite3_column_type";
+    fn int_at(st: u64, i: i32) -> i64 = "sqlite3_column_int64";
+    fn text_at(st: u64, i: i32) -> u64 = "sqlite3_column_text";
+    fn bytes_at(st: u64, i: i32) -> i32 = "sqlite3_column_bytes";
+    fn changes(db: u64) -> i32 = "sqlite3_changes";
+    fn read(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memcpy";
+}
+
+/// The number SQLite gives to what went wrong.
+@derive(Copy, Eq, Show) pub struct DbError { code: i32 }
+
+@derive(Copy) pub struct Database { priv handle: u64 }
+pub enum Value { Null, Int(i64), Text(str) }
+pub struct Rows { columns: u64, cells: Vec<Value> }
+
+const ROW_READY: i32 = 100i32
+const DONE: i32 = 101i32
+
+pub fn Rows.len(r: Rows) -> u64 { if r.columns == 0u64 { 0u64 } else { r.cells.len() / r.columns } }
+
+fn sure(code: i32) fails { DbError } { if code != 0i32 { fail DbError { code } } }
+
+pub fn Database.open(path: str) -> Database needs { Sql } fails { DbError } {
+    let out: [u64; 1] = [0u64]
+    // Read, write and create, and one thread at a time.
+    let code = Sql.open("$path\0", mut out, 32774i32, 0u64)
+    if code != 0i32 { let _ = Sql.close(out[0]); fail DbError { code } }
+    let _ = Sql.timeout(out[0], 5000i32)
+    Database { handle: out[0] }
+}
+
+pub fn Database.close(db: Database) needs { Sql } { let _ = Sql.close(db.handle) }
+
+/// Run statements that give no rows and take no values.
+pub fn Database.exec(db: Database, sql: str) needs { Sql } fails { DbError } { sure(Sql.exec(db.handle, "$sql\0", 0u64, 0u64, 0u64))? }
+
+pub fn Database.query(db: Database, sql: str, values: [Value]) -> Rows needs { Sql } fails { DbError } {
+    let out: [u64; 1] = [0u64]
+    sure(Sql.prepare(db.handle, sql, sql.len().to_i32(), mut out, 0u64))?
+    let st = out[0]
+    defer Sql.finish(st)
+    for i in 0u64..values.len() {
+        let at = i.to_i32() + 1i32
+        match values[i] {
+            .Null => {}
+            .Int(v) => sure(Sql.bind_int(st, at, v))?
+            // SQLite keeps a copy of its own.
+            .Text(s) => sure(Sql.bind_text(st, at, s, s.len().to_i32(), -1i64))?
+        }
+    }
+    let n = Sql.columns(st)
+    let cells: Vec<Value> = []
+    loop {
+        let code = Sql.step(st)
+        if code == DONE { break }
+        if code != ROW_READY { fail DbError { code } }
+        for i in 0i32..n {
+            let kind = Sql.kind(st, i)
+            if kind == 5i32 { cells.push(.Null) }
+            else if kind == 1i32 { cells.push(.Int(Sql.int_at(st, i))) }
+            else {
+                let from = Sql.text_at(st, i)
+                let size = Sql.bytes_at(st, i).to_u64()
+                let bytes: Vec<u8> = Vec.filled(size, 0u8)
+                if size > 0u64 { let _ = Sql.read(mut bytes.view_of_mut(), from, size) }
+                cells.push(.Text(std.text.from_utf8_lossy(bytes.view_of())))
+            }
+        }
+    }
+    Rows { columns: n.to_u64(), cells: move cells }
+}

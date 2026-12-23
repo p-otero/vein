@@ -1,0 +1,126 @@
+/// Conversions between the bitmaps of the clipboard, PNG files and the pixels of the previews.
+namespace vein
+
+const MAX_PIXELS: u64 = 67108864u64
+
+pub struct BitmapError { what: str }
+
+fn field_at(b: [u8], at: u64) -> u32 fails { BitmapError } {
+    if at + 4u64 > b.len() { fail BitmapError { what: "Clipboard bitmap header is truncated" } }
+    b[at].to_u32() | (b[at + 1u64].to_u32() << 8u32) | (b[at + 2u64].to_u32() << 16u32) | (b[at + 3u64].to_u32() << 24u32)
+}
+
+fn sure_size(w: u32, h: u32) fails { BitmapError } {
+    if w == 0u32 || h == 0u32 || w.to_u64() * h.to_u64() > MAX_PIXELS { fail BitmapError { what: "Unsupported image size: ${w}x$h" } }
+}
+
+/// The size of a PNG, from its header.
+pub fn png_size(png: [u8]) -> (u32, u32) fails { BitmapError } {
+    if png.len() < 24u64 || png[0] != 137u8 || png[1] != 80u8 { fail BitmapError { what: "Not a PNG image" } }
+    let w = field_at(png, 16u64)?.swap_bytes()
+    let h = field_at(png, 20u64)?.swap_bytes()
+    sure_size(w, h)?
+    (w, h)
+}
+
+/// The pixels of a bitmap of the clipboard, of 24 or 32 bits per pixel.
+pub fn dib_pixels(dib: [u8]) -> image.Image fails { BitmapError } {
+    let header = field_at(dib, 0u64)?
+    if header < 40u32 { fail BitmapError { what: "Unsupported bitmap header" } }
+    let w = field_at(dib, 4u64)?
+    let raw = field_at(dib, 8u64)?
+    let down = raw >= 2147483648u32
+    let h = if down { 0u32.wrapping_sub(raw) } else { raw }
+    let bits = field_at(dib, 12u64)? >> 16u32
+    let compression = field_at(dib, 16u64)?
+    sure_size(w, h)?
+    let at = header.to_u64() + field_at(dib, 32u64)?.to_u64() * 4u64
+    if compression == 3u32 {
+        if bits != 32u32 || field_at(dib, 40u64)? != 0xFF0000u32 || field_at(dib, 44u64)? != 0xFF00u32 || field_at(dib, 48u64)? != 0xFFu32 { fail BitmapError { what: "Unsupported bitmap channel order" } }
+        if header == 40u32 { at += 12u64 }
+    } else if compression != 0u32 { fail BitmapError { what: "Unsupported bitmap compression" } }
+    if bits != 24u32 && bits != 32u32 { fail BitmapError { what: "Unsupported bitmap depth: $bits" } }
+    let each = (bits / 8u32).to_u64()
+    let columns = w.to_u64()
+    let rows = h.to_u64()
+    let stride = (columns * each + 3u64) / 4u64 * 4u64
+    if at + stride * rows > dib.len() { fail BitmapError { what: "Clipboard bitmap is truncated" } }
+    // Most applications leave the fourth byte at zero, so it only counts when some pixel uses it.
+    let alpha = false
+    if each == 4u64 { for i in 0u64..columns * rows { if dib[at + i * 4u64 + 3u64] != 0u8 { alpha = true; break } } }
+    let pixels: Vec<u8> = Vec.filled(columns * rows * 4u64, 255u8)
+    let to: u64 = 0u64
+    for r in 0u64..rows {
+        let from = at + stride * if down { r } else { rows - 1u64 - r }
+        for _ in 0u64..columns {
+            pixels[to] = dib[from + 2u64]
+            pixels[to + 1u64] = dib[from + 1u64]
+            pixels[to + 2u64] = dib[from]
+            if alpha { pixels[to + 3u64] = dib[from + 3u64] }
+            to += 4u64
+            from += each
+        }
+    }
+    image.Image { w, h, pixels: move pixels }
+}
+
+fn on_white(c: u8, a: u32) -> u8 { ((c.to_u32() * a + 255u32 * (255u32 - a) + 127u32) / 255u32).to_u8() }
+
+/// The bitmap for applications that do not paste PNG. Transparent areas become white.
+pub fn dib_of(img: image.Image) -> Vec<u8> {
+    let columns = img.w.to_u64()
+    let rows = img.h.to_u64()
+    let out: Vec<u8> = Vec.filled(40u64 + columns * rows * 4u64, 255u8)
+    let fields: [u32; 10] = [40u32, img.w, img.h, 2097153u32, 0u32, (columns * rows * 4u64).to_u32(), 0u32, 0u32, 0u32, 0u32]
+    for i in 0u64..10u64 { for j in 0u64..4u64 { out[i * 4u64 + j] = ((fields[i] >> (j.to_u32() * 8u32)) & 255u32).to_u8() } }
+    let to: u64 = 40u64
+    for r in 0u64..rows {
+        let from = (rows - 1u64 - r) * columns * 4u64
+        for _ in 0u64..columns {
+            let a = img.pixels[from + 3u64].to_u32()
+            out[to] = on_white(img.pixels[from + 2u64], a)
+            out[to + 1u64] = on_white(img.pixels[from + 1u64], a)
+            out[to + 2u64] = on_white(img.pixels[from], a)
+            to += 4u64
+            from += 4u64
+        }
+    }
+    out
+}
+
+/// Average blocks of pixels so the image fits.
+pub fn reduced(img: image.Image, width: u32, height: u32) -> Picture {
+    let k = std.num.max(std.num.max((img.w + width - 1u32) / width, (img.h + height - 1u32) / height), 1u32).to_u64()
+    let columns = img.w.to_u64()
+    let rows = img.h.to_u64()
+    let w = (columns + k - 1u64) / k
+    let h = (rows + k - 1u64) / k
+    let px: Vec<u32> = Vec.with_capacity(w * h)
+    for y in 0u64..h {
+        for x in 0u64..w {
+            let r: u64 = 0u64
+            let g: u64 = 0u64
+            let b: u64 = 0u64
+            let a: u64 = 0u64
+            let n: u64 = 0u64
+            for yy in y * k..std.num.min((y + 1u64) * k, rows) {
+                for xx in x * k..std.num.min((x + 1u64) * k, columns) {
+                    let at = (yy * columns + xx) * 4u64
+                    // Weighted, so transparent pixels do not darken the edges.
+                    let v = img.pixels[at + 3u64].to_u64()
+                    r += img.pixels[at].to_u64() * v
+                    g += img.pixels[at + 1u64].to_u64() * v
+                    b += img.pixels[at + 2u64].to_u64() * v
+                    a += v
+                    n += 1u64
+                }
+            }
+            if a == 0u64 { px.push(0u32); continue }
+            let half = a / 2u64
+            px.push((((a + n / 2u64) / n).to_u32() << 24u32) | (((r + half) / a).to_u32() << 16u32) | (((g + half) / a).to_u32() << 8u32) | ((b + half) / a).to_u32())
+        }
+    }
+    Picture { width: w.to_i32(), height: h.to_i32(), px: move px }
+}
+
+fn image_caps() -> image.Caps { image.Caps { max_pixels: MAX_PIXELS } }

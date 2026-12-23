@@ -1,0 +1,12 @@
+namespace vein
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, Win, Mem, Sql, Ole, Ocr, Web, Display, Desk, Uia } {
+        let hidden = false
+        let reader = false
+        let screens = false
+        for a in std.os.args() { if a == "--startup" { hidden = true } else if a == TEXT_ARGUMENT { reader = true } else if a == HDR_ARGUMENT { screens = true } }
+        // Calling the functions of an object of Windows by their address asks for this.
+        provide { std.Unsafe } { provide { Com } { if reader { read_image_texts() } else if screens { copy_hdr_screens() } else { run(hidden) } } }
+    }
+}

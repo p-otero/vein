@@ -1,0 +1,97 @@
+/// Objects of Windows (COM), called through their tables of functions.
+///
+/// An object is the address of something whose first word is the address of its table.
+namespace vein
+
+pub shareable extern service Com {
+    @indirect fn plain(f: u64, this: u64) -> i32;
+    @indirect fn query(f: u64, this: u64, @ptr id: [u64], @ptr mut out: [u64]) -> i32;
+    @indirect fn get(f: u64, this: u64, @ptr mut out: [u64]) -> i32;
+    @indirect fn get_kind(f: u64, this: u64, kind: u32, @ptr mut out: [u64]) -> i32;
+    @indirect fn open(f: u64, this: u64, outer: u64, @ptr id: [u64], @ptr mut out: [u64]) -> i32;
+    @indirect fn handler(f: u64, this: u64, context: u64, @ptr which: [u64], @ptr id: [u64], @ptr mut out: [u64]) -> i32;
+    @indirect fn next(f: u64, this: u64, n: u32, @ptr mut items: [u64], @ptr mut got: [u32]) -> i32;
+    @indirect fn property(f: u64, this: u64, @ptr key: [u32], @ptr mut out: [u64]) -> i32;
+    @indirect fn made(f: u64, @ptr id: [u64], @ptr mut out: [u64]) -> i32;
+    @indirect fn describe(f: u64, this: u64, @ptr mut out: [u32]) -> i32;
+    @indirect fn device(f: u64, adapter: u64, kind: u32, module: u64, flags: u32, levels: u64, n: u32, version: u32, @ptr mut out: [u64], level: u64, @ptr mut context: [u64]) -> i32;
+    @indirect fn duplicate(f: u64, this: u64, device: u64, flags: u32, n: u32, @ptr formats: [u32], @ptr mut out: [u64]) -> i32;
+    @indirect fn frame(f: u64, this: u64, ms: u32, @ptr mut about: [u64], @ptr mut out: [u64]) -> i32;
+    @indirect fn texture(f: u64, this: u64, @ptr about: [u32], from: u64, @ptr mut out: [u64]) -> i32;
+    @indirect fn copy_all(f: u64, this: u64, to: u64, from: u64) -> i32;
+    @indirect fn map(f: u64, this: u64, what: u64, part: u32, how: u32, flags: u32, @ptr mut out: [u64]) -> i32;
+    @indirect fn unmap(f: u64, this: u64, what: u64, part: u32) -> i32;
+    @indirect fn give(f: u64, this: u64, what: u64, @ptr mut out: [u64]) -> i32;
+    @indirect fn set(f: u64, this: u64, v: u32) -> i32;
+    @indirect fn seek(f: u64, this: u64, at: u64) -> i32;
+    @indirect fn bytes(f: u64, this: u64, n: u32, @ptr from: [u8]) -> i32;
+    @indirect fn turned(f: u64, this: u64, format: i32, alpha: i32, change: u64, turn: i32, colour: i32, @ptr mut out: [u64]) -> i32;
+    @indirect fn picture(f: u64, this: u64, size: u64, flags: u32, @ptr mut out: [u64]) -> i32;
+    @indirect fn load(f: u64, this: u64, @ptr path: [u16], how: u32) -> i32;
+    @indirect fn link_path(f: u64, this: u64, @ptr mut text: [u16], n: i32, data: u64, flags: u32) -> i32;
+    @indirect fn link_text(f: u64, this: u64, @ptr mut text: [u16], n: i32) -> i32;
+    @indirect fn say(f: u64, this: u64, @ptr dialect: [u64], @ptr text: [u16]) -> i32;
+    @indirect fn run(f: u64, this: u64, outer: u64, @ptr id: [u64], params: u64, count: u64, @ptr mut out: [u64]) -> i32;
+    @indirect fn accessor(f: u64, this: u64, flags: u32, n: u64, @ptr bindings: [u64], row: u64, @ptr mut out: [u64], status: u64) -> i32;
+    @indirect fn drop_accessor(f: u64, this: u64, h: u64, count: u64) -> i32;
+    @indirect fn rows(f: u64, this: u64, chapter: u64, offset: i64, n: i64, @ptr mut got: [u64], @ptr place: [u64]) -> i32;
+    @indirect fn row(f: u64, this: u64, h: u64, accessor: u64, @ptr mut data: [u8]) -> i32;
+    @indirect fn drop_rows(f: u64, this: u64, n: u64, @ptr rows: [u64], options: u64, counts: u64, status: u64) -> i32;
+}
+
+pub shareable extern service Ole {
+    fn make(@ptr class: [u64], outer: u64, context: u32, @ptr id: [u64], @ptr mut out: [u64]) -> i32 = "CoCreateInstance";
+    fn free(p: u64) = "CoTaskMemFree";
+    fn known_item(@ptr folder: [u64], flags: u32, token: u64, @ptr id: [u64], @ptr mut out: [u64]) -> i32 = "SHGetKnownFolderItem";
+    fn known_path(@ptr folder: [u64], flags: u32, token: u64, @ptr mut out: [u64]) -> i32 = "SHGetKnownFolderPath";
+    fn item(@ptr name: [u16], context: u64, @ptr id: [u64], @ptr mut out: [u64]) -> i32 = "SHCreateItemFromParsingName";
+    fn property_key(@ptr name: [u16], @ptr mut key: [u32]) -> i32 = "PSGetPropertyKeyFromName";
+}
+
+/// The function number `i` of an object.
+pub fn slot(this: u64, i: u64) -> u64 needs { Mem } {
+    let p: [u64; 1] = [0u64]
+    let _ = Mem.read64(mut p, this, 8u64)
+    let at = p[0] + i * 8u64
+    let _ = Mem.read64(mut p, at, 8u64)
+    p[0]
+}
+
+pub fn release(this: u64) needs { Mem, Com } { if this != 0u64 { let _ = Com.plain(slot(this, 2u64), this) } }
+
+/// The same object seen as another interface, or zero. Both have to be released.
+pub fn as_interface(this: u64, id: [u64; 2]) -> u64 needs { Mem, Com } {
+    if this == 0u64 { return 0u64 }
+    let out: [u64; 1] = [0u64]
+    if Com.query(slot(this, 0u64), this, id, mut out) < 0i32 { 0u64 } else { out[0] }
+}
+
+/// An identifier written as Microsoft does, `0c733a8b-2a1c-11ce-ade5-00aa0044773d`, in memory.
+pub fn guid(text: str) -> [u64; 2] {
+    let digits: Vec<u64> = []
+    for c in text.chars() {
+        let n: u32 = c
+        if n >= 48u32 && n <= 57u32 { digits.push((n - 48u32).to_u64()) } else if n >= 97u32 && n <= 102u32 { digits.push((n - 87u32).to_u64()) }
+    }
+    if digits.len() != 32u64 { return [0u64, 0u64] }
+    let byte = [3u64, 2u64, 1u64, 0u64, 5u64, 4u64, 7u64, 6u64, 8u64, 9u64, 10u64, 11u64, 12u64, 13u64, 14u64, 15u64]
+    let out: [u64; 2] = [0u64, 0u64]
+    for i in 0u64..16u64 {
+        let v = (digits[byte[i] * 2u64] << 4u32) | digits[byte[i] * 2u64 + 1u64]
+        let word = i / 8u64
+        out[word] = out[word] | (v << ((i % 8u64) * 8u64).to_u32())
+    }
+    out
+}
+
+/// A text that Windows allocated.
+pub fn taken(at: u64) -> str needs { Mem, Ole } {
+    let text = text_at(at)
+    Ole.free(at)
+    text
+}
+
+test "com: identifiers are laid out as Windows expects" {
+    let g = guid("0c733a8b-2a1c-11ce-ade5-00aa0044773d")
+    assert g[0] == 0x11ce2a1c0c733a8bu64 && g[1] == 0x3d774400aa00e5adu64
+}

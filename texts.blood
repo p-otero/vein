@@ -1,0 +1,402 @@
+/// Text in pictures, read by the engine that comes with Windows, and the check for new versions.
+///
+/// The engine runs in a process of its own that lasts as long as there are pictures to read. Both
+/// sides talk through the standard input and output of that process: a picture goes as its length
+/// and its PNG file; the answer is a byte that says what it is, a length and a text.
+namespace vein
+
+pub shareable extern service Ocr {
+    fn start(kind: u32) -> i32 = "RoInitialize";
+    fn make_text(@ptr text: [u16], n: u32, @ptr mut out: [u64]) -> i32 = "WindowsCreateString";
+    fn drop_text(h: u64) -> i32 = "WindowsDeleteString";
+    fn text_buffer(h: u64, @ptr mut n: [u32]) -> u64 = "WindowsGetStringRawBuffer";
+    fn factory(class: u64, @ptr id: [u64], @ptr mut out: [u64]) -> i32 = "RoGetActivationFactory";
+    fn activate(class: u64, @ptr mut out: [u64]) -> i32 = "RoActivateInstance";
+    fn pipe(@ptr mut read: [u64], @ptr mut write: [u64], @ptr security: [u64], size: u32) -> i32 = "CreatePipe";
+    fn keep(h: u64, mask: u32, flags: u32) -> i32 = "SetHandleInformation";
+    fn spawn(program: u64, @ptr mut line: [u16], a: u64, b: u64, inherit: i32, flags: u32, env: u64, folder: u64, @ptr startup: [u64], @ptr mut made: [u64]) -> i32 = "CreateProcessW";
+    fn standard(which: i32) -> u64 = "GetStdHandle";
+    fn read(h: u64, @ptr mut to: [u8], n: u32, @ptr mut got: [u32], later: u64) -> i32 = "ReadFile";
+    fn write(h: u64, @ptr from: [u8], n: u32, @ptr mut done: [u32], later: u64) -> i32 = "WriteFile";
+    fn wait(h: u64, ms: u32) -> u32 = "WaitForSingleObject";
+}
+
+pub shareable extern service Web {
+    fn open(@ptr agent: [u16], access: u32, proxy: u64, bypass: u64, flags: u32) -> u64 = "WinHttpOpen";
+    fn timeouts(h: u64, a: i32, b: i32, c: i32, d: i32) -> i32 = "WinHttpSetTimeouts";
+    fn connect(h: u64, @ptr host: [u16], port: u32, zero: u32) -> u64 = "WinHttpConnect";
+    fn request(h: u64, @ptr verb: [u16], @ptr path: [u16], version: u64, referrer: u64, accept: u64, flags: u32) -> u64 = "WinHttpOpenRequest";
+    fn option(h: u64, which: u32, @ptr value: [u32], size: u32) -> i32 = "WinHttpSetOption";
+    fn send(h: u64, headers: u64, a: u32, body: u64, b: u32, c: u32, context: u64) -> i32 = "WinHttpSendRequest";
+    fn receive(h: u64, zero: u64) -> i32 = "WinHttpReceiveResponse";
+    fn header(h: u64, which: u32, name: u64, @ptr mut to: [u16], @ptr mut size: [u32], index: u64) -> i32 = "WinHttpQueryHeaders";
+    fn close(h: u64) -> i32 = "WinHttpCloseHandle";
+}
+
+pub const TEXT_ARGUMENT: str = "--read-image-text"
+/// How long the process that reads waits for another image before it ends, in ms.
+const TEXT_IDLE: u64 = 1000u64
+
+// ---- Messages between the two processes ----
+
+fn send_all(to: u64, bytes: [u8]) -> bool needs { Ocr } {
+    let done: [u32; 1] = [0u32]
+    let at: u64 = 0u64
+    while at < bytes.len() {
+        let some = std.num.min(bytes.len() - at, 65536u64)
+        if Ocr.write(to, bytes[at..at + some], some.to_u32(), mut done, 0u64) == 0i32 || done[0] == 0u32 { return false }
+        at += done[0].to_u64()
+    }
+    true
+}
+
+fn send_message(to: u64, bytes: [u8]) -> bool needs { Ocr } {
+    let n = bytes.len()
+    let head: [u8; 4] = [(n & 255u64).to_u8(), ((n >> 8u64) & 255u64).to_u8(), ((n >> 16u64) & 255u64).to_u8(), ((n >> 24u64) & 255u64).to_u8()]
+    send_all(to, head) && send_all(to, bytes)
+}
+
+fn receive_exactly(from: u64, n: u64) -> Option<Vec<u8>> needs { Ocr } {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let part: Vec<u8> = Vec.filled(std.num.min(n, 65536u64), 0u8)
+    let got: [u32; 1] = [0u32]
+    while out.len() < n {
+        if Ocr.read(from, mut part.view_of_mut(), std.num.min(n - out.len(), 65536u64).to_u32(), mut got, 0u64) == 0i32 || got[0] == 0u32 { return .None }
+        for i in 0u64..got[0].to_u64() { out.push(part[i]) }
+    }
+    .Some(out)
+}
+
+fn receive_message(from: u64) -> Option<Vec<u8>> needs { Ocr } {
+    let .Some(n) = receive_exactly(from, 4u64) else { return .None }
+    receive_exactly(from, n[0u64].to_u64() | (n[1u64].to_u64() << 8u64) | (n[2u64].to_u64() << 16u64) | (n[3u64].to_u64() << 24u64))
+}
+
+// ---- The launcher's side ----
+
+/// Another process of this same program, and the ends of the pipes to talk to it. Zeros when it
+/// is not running.
+pub struct Helper { process: u64 = 0u64, input: u64 = 0u64, output: u64 = 0u64 }
+
+pub fn Helper.start(mut r: Helper, argument: str) -> bool needs { Win, Ocr } {
+    if r.process != 0u64 { return true }
+    // The ends of the pipes that the other process gets are inherited; ours are not.
+    let security: [u64; 3] = [24u64, 0u64, 1u64]
+    let theirs_in: [u64; 1] = [0u64]
+    let ours_in: [u64; 1] = [0u64]
+    let ours_out: [u64; 1] = [0u64]
+    let theirs_out: [u64; 1] = [0u64]
+    if Ocr.pipe(mut theirs_in, mut ours_in, security, 0u32) == 0i32 { return false }
+    if Ocr.pipe(mut ours_out, mut theirs_out, security, 0u32) == 0i32 { let _ = Win.close_handle(theirs_in[0]); let _ = Win.close_handle(ours_in[0]); return false }
+    let _ = Ocr.keep(ours_in[0], 1u32, 0u32)
+    let _ = Ocr.keep(ours_out[0], 1u32, 0u32)
+    let startup: [u64; 13] = [104u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 256u64 << 32u64, 0u64, 0u64, theirs_in[0], theirs_out[0], 0u64]
+    let line = wide("\"${program_path()}\" $argument")
+    let made: [u64; 3] = [0u64, 0u64, 0u64]
+    let ok = Ocr.spawn(0u64, mut line.view_of_mut(), 0u64, 0u64, 1i32, 0x08000000u32, 0u64, 0u64, startup, mut made) != 0i32
+    let _ = Win.close_handle(theirs_in[0])
+    let _ = Win.close_handle(theirs_out[0])
+    if !ok { let _ = Win.close_handle(ours_in[0]); let _ = Win.close_handle(ours_out[0]); return false }
+    let _ = Win.close_handle(made[1])
+    r.process = made[0]
+    r.input = ours_in[0]
+    r.output = ours_out[0]
+    true
+}
+
+/// The process ends when there is nothing more to read.
+pub fn Helper.stop(mut r: Helper) needs { Win, Ocr } {
+    if r.process == 0u64 { return }
+    let _ = Win.close_handle(r.input)
+    let _ = Ocr.wait(r.process, 5000u32)
+    let _ = Win.close_handle(r.output)
+    let _ = Win.close_handle(r.process)
+    r.process = 0u64
+}
+
+/// The text of a PNG file, empty when it has none or cannot be read. Fails with a text to show
+/// when Windows cannot read any picture.
+fn Helper.read(mut r: Helper, png: [u8]) -> (str, str) needs { Win, Ocr } {
+    if !r.start(TEXT_ARGUMENT) { return ("", "The text reader did not start") }
+    let _ = send_message(r.input, png)
+    // A reader that gave up says why before it ends, and then sending fails.
+    let .Some(kind) = receive_exactly(r.output, 1u64) else { return ("", "The text reader stopped") }
+    let .Some(found) = receive_message(r.output) else { return ("", "The text reader stopped") }
+    let text = std.text.from_utf8_lossy(found.view_of())
+    match kind[0u64] { 0u8 => (text, ""), 1u8 => ("", ""), _ => ("", text) }
+}
+
+pub fn serve_texts(k: Lanes) needs { std.sys.Fs, Win, Ocr, Web } {
+    let reader = Helper {}
+    let found: Vec<(i64, str)> = []
+    loop {
+        let job: Option<TextJob> = .None
+        if reader.process == 0u64 && found.len() == 0u64 {
+            job = try { .Some(k.texts.recv()?) } catch { _ => return }
+        } else {
+            let next = k.texts.try_recv()
+            job = match move next { .Ok(j) => .Some(move j), .Err(_) => .None }
+            if job is .None && found.len() > 0u64 {
+                // Each batch publishes the history again, so one is better than many.
+                k.tell(.ImageTexts(move found))
+                found = []
+            }
+            if job is .None {
+                let late = k.texts.recv_timeout(TEXT_IDLE * 1000000u64)
+                job = match move late { .Ok(j) => .Some(move j), .Err(_) => .None }
+            }
+            if job is .None { reader.stop(); continue }
+        }
+        let error = ""
+        if move job is .Some(one) {
+            match move one {
+                .Read(id, path) => {
+                    // It may have been deleted while it waited.
+                    let png: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path)?) } catch { _ => .None }
+                    if move png is .Some(bytes) {
+                        let (text, why) = reader.read(bytes.view_of())
+                        if why.len() == 0u64 { found.push((id, text)) }
+                        error = why
+                    }
+                }
+                .Screen(png) => {
+                    let (text, why) = reader.read(png.view_of())
+                    if why.len() == 0u64 { k.tell(.Text(text)) }
+                    error = why
+                }
+                .CheckUpdate => { let (version, why) = latest_version(); k.tell(.Update(version, why)) }
+            }
+        }
+        if error.len() > 0u64 {
+            // The images stay unread, and are tried again when the program starts.
+            reader.stop()
+            loop { let more = k.texts.try_recv(); if move more is .Err(_) { break } }
+            k.tell(.Status(error))
+        }
+    }
+}
+
+// ---- The other side ----
+
+fn windows_text(text: str) -> u64 needs { Ocr } {
+    let units = wide(text)
+    let out: [u64; 1] = [0u64]
+    let _ = Ocr.make_text(units.view_of(), (units.len() - 1u64).to_u32(), mut out)
+    out[0]
+}
+
+/// The object that makes those of a class.
+fn factory_of(class: str, id: [u64; 2]) -> u64 needs { Ocr } {
+    let name = windows_text(class)
+    let out: [u64; 1] = [0u64]
+    let ok = Ocr.factory(name, id, mut out) >= 0i32
+    let _ = Ocr.drop_text(name)
+    if ok { out[0] } else { 0u64 }
+}
+
+/// A new object of a class, as one of its interfaces.
+fn new_object(class: str, id: [u64; 2]) -> u64 needs { Mem, Com, Ocr } {
+    let name = windows_text(class)
+    let out: [u64; 1] = [0u64]
+    let ok = Ocr.activate(name, mut out) >= 0i32
+    let _ = Ocr.drop_text(name)
+    if !ok { return 0u64 }
+    let made = as_interface(out[0], id)
+    release(out[0])
+    made
+}
+
+/// Ask an object for another one.
+fn asked(this: u64, i: u64) -> u64 needs { Mem, Com } {
+    let out: [u64; 1] = [0u64]
+    if this == 0u64 || Com.get(slot(this, i), this, mut out) < 0i32 { 0u64 } else { out[0] }
+}
+
+/// What an operation that takes its time ends with, or zero. Releases the operation.
+fn finished(operation: u64) -> u64 needs { Win, Mem, Com } {
+    let state = as_interface(operation, guid("00000036-0000-0000-c000-000000000046"))
+    if state == 0u64 { release(operation); return 0u64 }
+    while asked(state, 7u64) == 0u64 { Win.pause(1u32) }
+    let done = asked(state, 7u64) == 1u64
+    release(state)
+    let result = if done { asked(operation, 8u64) } else { 0u64 }
+    release(operation)
+    result
+}
+
+/// The size a picture is read at. The engine misses accents in small letters, so it reads those
+/// up to 4000 pixels at twice their size, and it takes no side longer than `limit`.
+fn reading_size(w: u32, h: u32, limit: u32) -> (u32, u32) {
+    let longest = std.num.max(std.num.max(w, h), 1u32)
+    if longest <= std.num.min(4000u32, limit / 2u32) { return (w * 2u32, h * 2u32) }
+    if longest <= limit { return (w, h) }
+    (side_within(w, limit, longest), side_within(h, limit, longest))
+}
+
+fn side_within(side: u32, limit: u32, longest: u32) -> u32 { std.num.max(side.to_u64() * limit.to_u64() / longest.to_u64(), 1u64).to_u32() }
+
+/// The engine for the languages of the user, or for any language Windows can read.
+fn text_engine(makers: u64) -> u64 needs { Mem, Com } {
+    let engine = asked(makers, 10u64)
+    if engine != 0u64 { return engine }
+    let languages = asked(makers, 7u64)
+    if languages == 0u64 { return 0u64 }
+    let first: [u64; 1] = [0u64]
+    let ok = Com.get_kind(slot(languages, 6u64), languages, 0u32, mut first) >= 0i32
+    release(languages)
+    if !ok || first[0] == 0u64 { return 0u64 }
+    let made: [u64; 1] = [0u64]
+    let _ = Com.give(slot(makers, 9u64), makers, first[0], mut made)
+    release(first[0])
+    made[0]
+}
+
+/// The picture of a PNG file as the engine takes it, or zero.
+fn picture_of(png: [u8], limit: u32) -> u64 needs { Win, Mem, Com, Ocr } {
+    let file = new_object("Windows.Storage.Streams.InMemoryRandomAccessStream", guid("905a0fe1-bc53-11df-8c49-001e4fc686da"))
+    if file == 0u64 { return 0u64 }
+    let sink = as_interface(file, guid("905a0fe6-bc53-11df-8c49-001e4fc686da"))
+    let writers = factory_of("Windows.Storage.Streams.DataWriter", guid("338c67c2-8b84-4c2b-9c50-7b8767847a1f"))
+    let writer: [u64; 1] = [0u64]
+    if writers != 0u64 { let _ = Com.give(slot(writers, 6u64), writers, sink, mut writer) }
+    release(writers)
+    release(sink)
+    if writer[0] != 0u64 {
+        let _ = Com.bytes(slot(writer[0], 12u64), writer[0], png.len().to_u32(), png)
+        let _ = finished(asked(writer[0], 29u64))
+        release(asked(writer[0], 32u64))
+        release(writer[0])
+    }
+    let _ = Com.seek(slot(file, 11u64), file, 0u64)
+    let decoders = factory_of("Windows.Graphics.Imaging.BitmapDecoder", guid("438ccb26-bcef-4e95-bad6-23a822e58d01"))
+    let opening: [u64; 1] = [0u64]
+    if decoders != 0u64 { let _ = Com.give(slot(decoders, 14u64), decoders, file, mut opening) }
+    release(decoders)
+    let decoder = finished(opening[0])
+    let picture: u64 = 0u64
+    if decoder != 0u64 {
+        let frame = as_interface(decoder, guid("72a49a1c-8081-438d-91bc-94ecfc8185c6"))
+        let (w, h) = reading_size(asked(frame, 12u64).to_u32(), asked(frame, 13u64).to_u32(), limit)
+        release(frame)
+        let change = new_object("Windows.Graphics.Imaging.BitmapTransform", guid("ae755344-e268-4d35-adcf-e995d31a8d34"))
+        let _ = Com.set(slot(change, 7u64), change, w)
+        let _ = Com.set(slot(change, 9u64), change, h)
+        let _ = Com.set(slot(change, 11u64), change, 2u32)
+        let source = as_interface(decoder, guid("fe287c9a-420c-4963-87ad-691436e08383"))
+        let reading: [u64; 1] = [0u64]
+        let _ = Com.turned(slot(source, 8u64), source, 87i32, 0i32, change, 0i32, 0i32, mut reading)
+        picture = finished(reading[0])
+        release(source)
+        release(change)
+        release(decoder)
+    }
+    release(file)
+    picture
+}
+
+/// The lines that the engine finds in a PNG file.
+fn recognised(engine: u64, limit: u32, png: [u8]) -> Option<str> needs { Win, Mem, Com, Ocr } {
+    let picture = picture_of(png, limit)
+    if picture == 0u64 { return .None }
+    let reading: [u64; 1] = [0u64]
+    let _ = Com.give(slot(engine, 6u64), engine, picture, mut reading)
+    let result = finished(reading[0])
+    release(picture)
+    if result == 0u64 { return .None }
+    let lines = asked(result, 6u64)
+    let out = std.text.Builder.new()
+    for i in 0u64..asked(lines, 7u64) & 0xFFFFFFFFu64 {
+        let line: [u64; 1] = [0u64]
+        if Com.get_kind(slot(lines, 6u64), lines, i.to_u32(), mut line) < 0i32 { break }
+        if i > 0u64 { out.push_str("\n") }
+        let text = asked(line[0], 7u64)
+        let n: [u32; 1] = [0u32]
+        out.push_str(text_at(Ocr.text_buffer(text, mut n)))
+        let _ = Ocr.drop_text(text)
+        release(line[0])
+    }
+    release(lines)
+    release(result)
+    .Some(out.finish())
+}
+
+/// Read every picture of the standard input until it ends.
+pub fn read_image_texts() -> u8 needs { Win, Mem, Com, Ocr } {
+    let input = Ocr.standard(0i32 - 10i32)
+    let output = Ocr.standard(0i32 - 11i32)
+    let _ = Ocr.start(1u32)
+    let makers = factory_of("Windows.Media.Ocr.OcrEngine", guid("5bffa85a-3384-3540-9940-699120d428a8"))
+    let engine = if makers == 0u64 { 0u64 } else { text_engine(makers) }
+    if engine == 0u64 {
+        let _ = send_all(output, [2u8])
+        let _ = send_message(output, "Windows cannot read text in images")
+        return 1u8
+    }
+    let limit = asked(makers, 6u64).to_u32()
+    loop {
+        let .Some(png) = receive_message(input) else { return 0u8 }
+        let found = recognised(engine, limit, png.view_of())
+        let _ = send_all(output, [if found is .None { 1u8 } else { 0u8 }])
+        if !send_message(output, found ?? "") { return 1u8 }
+    }
+}
+
+// ---- New versions ----
+
+/// The version of the latest release, or why it is not known.
+fn latest_version() -> (str, str) needs { Win, Web } {
+    // This address redirects to the page of the latest release, whose last part is its tag.
+    let (place, error) = redirect_target("github.com", "/p-otero/vein/releases/latest")
+    if error.len() > 0u64 { return ("", error) }
+    version_in(place)
+}
+
+fn version_in(place: str) -> (str, str) {
+    let tag = file_name(place.replace("/", "\\"))
+    if place.contains("/releases/tag/") { if release_version(tag) is .Some(v) { return (v, "") } }
+    ("", "There is no published version")
+}
+
+fn failure(what: str) -> str needs { Win } { "$what failed: error ${Win.last_error()}" }
+
+/// Where an address redirects to. Downloads nothing and follows nothing.
+fn redirect_target(host: str, path: str) -> (str, str) needs { Win, Web } {
+    let session = Web.open(wide("Vein").view_of(), 4u32, 0u64, 0u64, 0u32)
+    if session == 0u64 { return ("", failure("WinHttpOpen")) }
+    let _ = Web.timeouts(session, 10000i32, 10000i32, 10000i32, 10000i32)
+    let link = Web.connect(session, wide(host).view_of(), 443u32, 0u32)
+    let ask = if link == 0u64 { 0u64 } else { Web.request(link, wide("HEAD").view_of(), wide(path).view_of(), 0u64, 0u64, 0u64, 0x800000u32) }
+    let out = if ask == 0u64 { ("", failure("WinHttpOpenRequest")) } else { location_of(ask) }
+    if ask != 0u64 { let _ = Web.close(ask) }
+    if link != 0u64 { let _ = Web.close(link) }
+    let _ = Web.close(session)
+    out
+}
+
+fn location_of(ask: u64) -> (str, str) needs { Win, Web } {
+    // Redirects are not followed.
+    if Web.option(ask, 63u32, [2u32], 4u32) == 0i32 { return ("", failure("WinHttpSetOption")) }
+    if Web.send(ask, 0u64, 0u32, 0u64, 0u32, 0u32, 0u64) == 0i32 { return ("", failure("WinHttpSendRequest")) }
+    if Web.receive(ask, 0u64) == 0i32 { return ("", failure("WinHttpReceiveResponse")) }
+    let status: [u16; 2] = [0u16, 0u16]
+    let size: [u32; 1] = [4u32]
+    if Web.header(ask, 0x20000013u32, 0u64, mut status, mut size, 0u64) == 0i32 { return ("", failure("WinHttpQueryHeaders")) }
+    if status[0] < 300u16 || status[0] >= 400u16 { return ("", "The server answered ${status[0]}") }
+    let place: Vec<u16> = Vec.filled(1024u64, 0u16)
+    size[0] = 2048u32
+    if Web.header(ask, 33u32, 0u64, mut place.view_of_mut(), mut size, 0u64) == 0i32 { return ("", failure("WinHttpQueryHeaders")) }
+    (narrow(place.view_of()), "")
+}
+
+test "texts: pictures are read at a size the engine takes" {
+    assert reading_size(300u32, 200u32, 10000u32) == (600u32, 400u32)
+    assert reading_size(4001u32, 200u32, 10000u32) == (4001u32, 200u32)
+    assert reading_size(20000u32, 1u32, 10000u32) == (10000u32, 1u32)
+    assert reading_size(3000u32, 10u32, 5000u32) == (3000u32, 10u32)
+}
+
+test "texts: the version is the tag of the release page" {
+    assert version_in("https://github.com/a/b/releases/tag/v0.3.0").0 == "0.3.0"
+    assert version_in("https://github.com/a/b/releases/").1.len() > 0u64
+    assert version_in("https://github.com/a/b/releases/tag/nightly").1.len() > 0u64
+}

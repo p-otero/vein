@@ -1,0 +1,232 @@
+/// Captures a part of the screen, chosen and annotated by the user.
+///
+/// The screen is copied once and shown back in a window over everything, so what is selected
+/// cannot change meanwhile. Nothing of this exists between captures.
+namespace vein
+
+pub shareable extern service Desk {
+    fn copy_pixels(d: u64, x: i32, y: i32, w: i32, h: i32, from: u64, from_x: i32, from_y: i32, how: u32) -> i32 = "BitBlt";
+    fn monitors(d: u64, clip: u64, each: u64, found: u64) -> i32 = "EnumDisplayMonitors";
+    fn windows(each: u64, found: u64) -> i32 = "EnumWindows";
+    @c_symbol("vein_each_monitor") fn each_monitor() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> i32>;
+    @c_symbol("vein_each_window") fn each_window() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    fn monitor_dpi(m: u64, kind: u32, @ptr mut x: [u32], @ptr mut y: [u32]) -> i32 = "GetDpiForMonitor";
+    fn style(h: u64, which: i32) -> u32 = "GetWindowLongW";
+    fn class(h: u64, @ptr mut name: [u16], n: i32) -> i32 = "GetClassNameW";
+    fn dwm_get(h: u64, what: u32, @ptr mut value: [i32], n: u32) -> i32 = "DwmGetWindowAttribute";
+    fn compose() -> i32 = "DwmFlush";
+    fn destroy(h: u64) -> i32 = "DestroyWindow";
+    fn timer(h: u64, id: u64, ms: u32, f: u64) -> u64 = "SetTimer";
+    fn end_timer(h: u64, id: u64) -> i32 = "KillTimer";
+    fn affinity(h: u64, who: u32) -> i32 = "SetWindowDisplayAffinity";
+    fn add_font(@ptr file: [u8], n: u32, zero: u64, @ptr mut count: [u32]) -> u64 = "AddFontMemResourceEx";
+    fn drop_font(f: u64) -> i32 = "RemoveFontMemResourceEx";
+    fn waiting(h: u64, to: u64, n: u32, got: u64, @ptr mut total: [u32], left: u64) -> i32 = "PeekNamedPipe";
+    fn free(heap: u64, flags: u32, at: u64) -> i32 = "HeapFree";
+}
+
+const FOUND_MOST: u64 = 20000u64
+const HDR_TIMER: u64 = 1u64
+
+/// Add a value to a list in memory that starts with how many it has.
+fn found_one(v: u64, found: u64) -> i32 needs { Mem } {
+    let n: [u64; 1] = [0u64]
+    let _ = Mem.read64(mut n, found, 8u64)
+    if n[0] >= FOUND_MOST { return 0i32 }
+    let _ = Mem.write64(found + 8u64 + n[0] * 8u64, [v], 8u64)
+    let _ = Mem.write64(found, [n[0] + 1u64], 8u64)
+    1i32
+}
+
+@c_fn("vein_each_monitor") fn on_each_monitor(m: u64, d: u64, area: u64, found: u64) -> i32 needs { Mem } { found_one(m, found) }
+@c_fn("vein_each_window") fn on_each_window(h: u64, found: u64) -> i32 needs { Mem } { found_one(h, found) }
+
+fn listed(of_windows: bool) -> Vec<u64> needs { Win, Mem, Desk } {
+    let at = Win.allocate(Win.heap(), 0u32, (FOUND_MOST + 1u64) * 8u64)
+    if at == 0u64 { return [] }
+    let _ = Mem.write64(at, [0u64], 8u64)
+    let _ = if of_windows { Desk.windows(Desk.each_window().raw(), at) } else { Desk.monitors(0u64, 0u64, Desk.each_monitor().raw(), at) }
+    let n: [u64; 1] = [0u64]
+    let _ = Mem.read64(mut n, at, 8u64)
+    let out: Vec<u64> = Vec.filled(n[0], 0u64)
+    if n[0] > 0u64 { let _ = Mem.read64(mut out.view_of_mut(), at + 8u64, n[0] * 8u64) }
+    let _ = Desk.free(Win.heap(), 0u32, at)
+    out
+}
+
+fn screens_now() -> Vec<Screen> needs { Win, Mem, Desk } {
+    let out: Vec<Screen> = []
+    for m in listed(false) {
+        let info: [i32; 10] = [40i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32]
+        let _ = Win.monitor_info(m, mut info)
+        let x: [u32; 1] = [96u32]
+        let y: [u32; 1] = [96u32]
+        let _ = Desk.monitor_dpi(m, 0u32, mut x, mut y)
+        out.push(Screen { area: Zone { left: info[1], top: info[2], right: info[3], bottom: info[4] }, percent: (x[0] * 100u32 / 96u32).to_i32() })
+    }
+    out
+}
+
+/// The areas a click can select: the windows, those in front first, and then whole screens.
+fn windows_now(screens: Vec<Screen>, area: Zone) -> Vec<Zone> needs { Win, Mem, Desk } {
+    let out: Vec<Zone> = []
+    for h in listed(true) { let z = window_zone(h).shared(area); if !z.is_empty() { out.push(z) } }
+    for s in screens { let z = s.area.shared(area); if !z.is_empty() { out.push(z) } }
+    out
+}
+
+/// What a window covers without its shadow, or nowhere when there is nothing to see.
+fn window_zone(h: u64) -> Zone needs { Win, Desk } {
+    // Clicks go through some windows: they decorate what is behind.
+    if Win.is_visible(h) == 0i32 || Win.is_minimised(h) != 0i32 || (Desk.style(h, -20i32) & 0x20u32) != 0u32 { return NOWHERE }
+    let hidden: [i32; 1] = [0i32]
+    let _ = Desk.dwm_get(h, 14u32, mut hidden, 4u32)
+    let r: [i32; 4] = [0i32; 4]
+    if hidden[0] != 0i32 || Desk.dwm_get(h, 9u32, mut r, 16u32) != 0i32 { return NOWHERE }
+    let name: [u16; 32] = [0u16; 32]
+    let _ = Desk.class(h, mut name, 32i32)
+    let class = narrow(name)
+    // The desktop covers every screen. One of them is more useful.
+    if class == "Progman" || class == "WorkerW" { return NOWHERE }
+    Zone { left: r[0], top: r[1], right: r[2], bottom: r[3] }
+}
+
+/// A copy of every screen. It has no pixels when Windows refuses, as it does while the screen is
+/// locked or asks for an administrator.
+fn shot_now() -> Shot needs { Win, Desk } {
+    let area = sized(Win.metric(76i32), Win.metric(77i32), Win.metric(78i32), Win.metric(79i32))
+    let shot = Shot { area, px: [] }
+    let screen = Win.screen_dc(0u64)
+    let d = Win.memory_dc(screen)
+    let b = Win.bitmap(screen, area.width(), area.height())
+    let old = Win.select(d, b)
+    let done = Desk.copy_pixels(d, 0i32, 0i32, area.width(), area.height(), screen, area.left, area.top, 0x40CC0020u32) != 0i32
+    let _ = Win.select(d, old)
+    if done && b != 0u64 {
+        shot.px = Vec.filled(area.width().to_u64() * area.height().to_u64(), 0u32)
+        let info = image_header(area.width(), area.height())
+        let _ = Win.bitmap_bits(d, b, 0u32, area.height().to_u32(), mut shot.px.view_of_mut(), mut info, 0u32)
+    }
+    // A desktop that is not on screen cannot be copied, so the tests see a board of squares.
+    if !done && environment("VEIN_MEASURING").len() > 0u64 {
+        for y in 0i32..area.height() { for x in 0i32..area.width() { shot.px.push(if (x / 40i32 + y / 40i32) % 2i32 == 0i32 { 0xE8E4D8u32 } else { 0x3060A0u32 }) } }
+    }
+    let _ = Win.delete_object(b)
+    let _ = Win.delete_dc(d)
+    let _ = Win.release_dc(0u64, screen)
+    shot
+}
+
+/// A capture that is open.
+pub struct Overlay {
+    kind: CaptureKind
+    window: u64 = 0u64
+    s: Session
+    shot: Shot
+    font: u64
+    hdr: Helper = Helper {}
+    /// Whether the HDR screens are copied, so this program may cover them.
+    ready: bool = true
+    pressed: Option<Spot> = .None
+    previous: u64
+}
+
+/// Open a capture. `closing` is a window that has just closed and must not appear in it.
+pub fn open_overlay(kind: CaptureKind, closing: bool) -> Option<Overlay> needs { Win, Mem, Ocr, Display, Desk } {
+    // The window is gone from the screen once Windows has composed it again.
+    if closing { let _ = Desk.compose(); let _ = Desk.compose() }
+    let hdr = Helper {}
+    let has_hdr = hdr_screens().len() > 0u64 && hdr.start(HDR_ARGUMENT)
+    let shot = shot_now()
+    if shot.px.len() == 0u64 { hdr.stop(); return .None }
+    let screens = screens_now()
+    let windows = windows_now(screens, shot.area)
+    let count: [u32; 1] = [0u32]
+    let o = Overlay {
+        kind, s: Session { screens: move screens, windows: move windows, annotate: kind == .Annotate }, shot: move shot
+        font: Desk.add_font(GEIST_MEDIUM, GEIST_MEDIUM.len().to_u32(), 0u64, mut count), hdr: move hdr, ready: !has_hdr, previous: Win.foreground()
+    }
+    let z = o.shot.area
+    o.window = Win.create(0x88u32, wide(CLASS_NAME).view_of(), wide("Vein capture").view_of(), 0x80000000u32, z.left, z.top, z.width(), z.height(), 0u64, 0u64, Win.module(0u64), 0u64)
+    // Fading in would only delay the selection.
+    let _ = Win.dwm_set(o.window, 3u32, [1i32], 4u32)
+    // The copy of the HDR screens may still be on its way, and must not show this window.
+    if !o.ready { let _ = Desk.affinity(o.window, 0x11u32); let _ = Desk.timer(o.window, HDR_TIMER, 30u32, 0u64) }
+    let _ = Win.show(o.window, 5i32)
+    let _ = Win.set_foreground(o.window)
+    o.draw(z)
+    .Some(move o)
+}
+
+fn Overlay.draw(o: Overlay, part: Zone) needs { Win } {
+    let c = capture_view(o.shot, o.s, part)
+    if c.area.is_empty() { return }
+    let d = Win.screen_dc(o.window)
+    let w = c.area.width()
+    let h = c.area.height()
+    let _ = Win.put_pixels(d, c.area.left - o.shot.area.left, c.area.top - o.shot.area.top, w.to_u32(), h.to_u32(), 0i32, 0i32, 0u32, h.to_u32(), c.px.view_of(), image_header(w, h), 0u32)
+    let _ = Win.release_dc(o.window, d)
+}
+
+/// A message for the window of the capture. Only what is different is drawn again.
+pub fn Overlay.on_message(mut o: Overlay, what: u32, w: u64, l: i64) -> Step needs { Win, Mem, Ocr, Desk } {
+    if what == RELAYED + 0x0Fu32 { o.draw(o.shot.area); return .Continue }
+    if what == 0x205u32 || (what == RELAYED + 0x06u32 && (w & 65535u64) == 0u64) { return .Cancel }
+    if what == 0x113u32 {
+        if !o.ready && o.hdr_copied() {
+            o.ready = true
+            // From now on, whoever shares the screen shows this window too.
+            let _ = Desk.end_timer(o.window, HDR_TIMER)
+            let _ = Desk.affinity(o.window, 0u32)
+        }
+        return .Continue
+    }
+    let mouse = what >= 0x200u32 && what <= 0x202u32
+    if !mouse && what != 0x102u32 { return .Continue }
+    let before = o.s.scene()
+    let step: Step = .Continue
+    if mouse {
+        let at = Spot { x: o.shot.area.left + half_of(l), y: o.shot.area.top + half_of(l >> 16i64) }
+        if what == 0x201u32 { o.pressed = .Some(at); let _ = Win.capture(o.window); step = o.s.press(at) }
+        else if what == 0x202u32 {
+            let from = o.pressed
+            o.pressed = .None
+            let _ = Win.release_capture()
+            if from is .Some(_) { o.s.drag(from, at) }
+            step = o.s.release()
+        } else { o.s.drag(o.pressed, at) }
+        let _ = Win.set_cursor(Win.cursor(0u64, o.s.cursor(at)))
+    } else if w == 22u64 { o.s.paste(clipboard_text()) } else { step = o.s.type_character(w.to_u32()) }
+    if step == .Continue { for part in damage(before, o.s.scene()) { if !part.is_empty() { o.draw(part) } } }
+    step
+}
+
+/// A signed coordinate of the mouse.
+fn half_of(l: i64) -> i32 { let v = (l & 65535i64).to_i32(); if v >= 32768i32 { v - 65536i32 } else { v } }
+
+/// Whether the other process has said that the screens are copied, or is gone.
+fn Overlay.hdr_copied(o: Overlay) -> bool needs { Desk } {
+    let n: [u32; 1] = [0u32]
+    Desk.waiting(o.hdr.output, 0u64, 0u32, 0u64, mut n, 0u64) == 0i32 || n[0] > 0u32
+}
+
+/// Close the capture. Returns the picture as a `CF_DIB` block, empty when it was cancelled.
+pub fn Overlay.close(mut o: Overlay, step: Step) -> Vec<u8> needs { Win, Mem, Ocr, Desk } {
+    let _ = Desk.destroy(o.window)
+    let _ = Win.set_foreground(o.previous)
+    let dib: Vec<u8> = []
+    if step == .Finish {
+        // The picture does not wait long for the second copy.
+        let waited: u32 = 0u32
+        while o.hdr.process != 0u64 && !o.hdr_copied() && waited < 800u32 { Win.pause(5u32); waited += 5u32 }
+        let part = o.s.selection ?? NOWHERE
+        if o.hdr.process != 0u64 && o.hdr_copied() && receive_exactly(o.hdr.output, 1u64) is .Some(_) {
+            let frames = ask_hdr(mut o.hdr, part)
+            correct_hdr(mut o.shot, part, frames)
+        }
+        dib = capture_picture(o.shot, o.s)
+    }
+    o.hdr.stop()
+    if o.font != 0u64 { let _ = Desk.drop_font(o.font) }
+    dib
+}

@@ -1,0 +1,344 @@
+/// Draws shapes, icons, images and text on the pixels of the window.
+///
+/// Positions and sizes are the ones of the design. `scale` turns them into pixels of the screen.
+namespace vein
+
+@derive(Copy) pub struct Rect { x: f32, y: f32, w: f32, h: f32 }
+
+pub fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect { Rect { x, y, w, h } }
+pub fn Rect.right(r: Rect) -> f32 { r.x + r.w }
+pub fn Rect.bottom(r: Rect) -> f32 { r.y + r.h }
+pub fn Rect.inset(r: Rect, by: f32) -> Rect { Rect { x: r.x + by, y: r.y + by, w: r.w - 2.0 * by, h: r.h - 2.0 * by } }
+pub fn Rect.has(r: Rect, x: f32, y: f32) -> bool { x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h }
+
+/// Colours are 0xAARRGGBB.
+pub fn grey(n: u32) -> u32 { 4278190080u32 | n * 65793u32 }
+pub fn faded(colour: u32, alpha: f32) -> u32 { (colour & 16777215u32) | (((colour >> 24u32).to_f32() * alpha + 0.5).to_u32() << 24u32) }
+
+pub const NONE: u32 = 0u32
+pub const POPOVER: u32 = 0xFF171717u32
+pub const FOREGROUND: u32 = 0xFFFAFAFAu32
+pub const MUTED: u32 = 0xFF262626u32
+pub const MUTED_FOREGROUND: u32 = 0xFFB1B1B1u32
+pub const PRIMARY: u32 = 0xFFE5E5E5u32
+pub const PRIMARY_FOREGROUND: u32 = 0xFF171717u32
+pub const BORDER: u32 = 0xFF2E2E2Eu32
+pub const KEY_BORDER: u32 = 0xFF3C3C3Cu32
+pub const HIGHLIGHT: u32 = 0xFF2E2E2Eu32
+pub const HIGHLIGHT_BORDER: u32 = 0xFF4D4D4Du32
+pub const HOVER: u32 = 0xFF222222u32
+pub const DESTRUCTIVE: u32 = 0xFFFF6467u32
+
+/// Pixels of an image, 0xAARRGGBB.
+pub struct Picture { width: i32, height: i32, px: Vec<u32> }
+
+/// A text that was written, and where.
+pub struct Said { r: Rect, text: str }
+
+pub struct Canvas {
+    said: Vec<Said> = []
+    width: i32
+    height: i32
+    scale: f32
+    px: Vec<u32> = []
+    fonts: Fonts
+    tones: Vec<u8> = tones()
+    icons: Map<u64, Glyph> = Map.new()
+    /// Nothing is painted out of here, in pixels: left, top, right, bottom.
+    clip: [i32; 4]
+}
+
+pub fn Canvas.new(width: i32, height: i32, scale: f32) -> Canvas {
+    Canvas { width, height, scale, px: Vec.filled((width * height).to_u64(), 0u32), fonts: Fonts.new(), clip: [0i32, 0i32, width, height] }
+}
+
+fn blend(under: u32, over: u32, alpha: u32) -> u32 {
+    if alpha >= 255u32 { return over & 16777215u32 }
+    let a = alpha + (alpha >> 7u32)
+    let rb = under & 16711935u32
+    let g = under & 65280u32
+    let orb = over & 16711935u32
+    let og = over & 65280u32
+    (((rb * (256u32 - a) + orb * a) >> 8u32) & 16711935u32) | (((g * (256u32 - a) + og * a) >> 8u32) & 65280u32)
+}
+
+fn Canvas.snap(c: Canvas, v: f32) -> i32 { std.f32.round(v * c.scale).to_i32() }
+
+/// Paint only inside `r` until the previous limits come back. Returns those.
+pub fn Canvas.limit(mut c: Canvas, r: Rect) -> [i32; 4] {
+    let before = c.clip
+    c.clip = [std.num.max(before[0], c.snap(r.x)), std.num.max(before[1], c.snap(r.y)), std.num.min(before[2], c.snap(r.right())), std.num.min(before[3], c.snap(r.bottom()))]
+    before
+}
+
+pub fn Canvas.clear(mut c: Canvas, colour: u32) {
+    let v = colour & 16777215u32
+    for i in 0u64..c.px.len() { c.px[i] = v }
+}
+
+pub fn Canvas.fill(mut c: Canvas, r: Rect, colour: u32) {
+    let alpha = colour >> 24u32
+    if alpha == 0u32 { return }
+    let x0 = std.num.max(c.snap(r.x), c.clip[0])
+    let x1 = std.num.min(c.snap(r.right()), c.clip[2])
+    if x0 >= x1 { return }
+    for y in std.num.max(c.snap(r.y), c.clip[1])..std.num.min(c.snap(r.bottom()), c.clip[3]) {
+        let row = (y * c.width).to_u64()
+        for i in row + x0.to_u64()..row + x1.to_u64() { c.px[i] = blend(c.px[i], colour, alpha) }
+    }
+}
+
+/// A line one pixel thick at any scale, along the top or the left of `r`.
+pub fn Canvas.hairline(mut c: Canvas, x: f32, y: f32, w: f32, h: f32, colour: u32) {
+    let one = 1.0 / c.scale
+    c.fill(rect(x, y, if w > 0.0 { w } else { one }, if h > 0.0 { h } else { one }), colour)
+}
+
+/// Distance from a point to a box with round corners. Negative inside.
+fn box_distance(px: f32, py: f32, cx: f32, cy: f32, hw: f32, hh: f32, radius: f32) -> f32 {
+    let qx = std.f32.abs(px - cx) - hw + radius
+    let qy = std.f32.abs(py - cy) - hh + radius
+    let ox = std.f32.max(qx, 0.0)
+    let oy = std.f32.max(qy, 0.0)
+    std.f32.sqrt(ox * ox + oy * oy) + std.f32.min(std.f32.max(qx, qy), 0.0) - radius
+}
+
+/// A box with round corners, with its inside and its border one unit thick.
+pub fn Canvas.round(mut c: Canvas, r: Rect, radius: f32, inside: u32, border: u32) {
+    let l = c.snap(r.x)
+    let t = c.snap(r.y)
+    let right = c.snap(r.right())
+    let b = c.snap(r.bottom())
+    let hw = (right - l).to_f32() * 0.5
+    let hh = (b - t).to_f32() * 0.5
+    let cx = l.to_f32() + hw
+    let cy = t.to_f32() + hh
+    let rad = std.f32.min(radius * c.scale, std.f32.min(hw, hh))
+    let edge = if border >> 24u32 == 0u32 { 0.0 } else { std.f32.max(1.0, std.f32.round(c.scale)) }
+    let corner = std.f32.ceil(std.f32.max(rad, edge)).to_i32() + 1i32
+    let ia = (inside >> 24u32).to_f32()
+    let ba = (border >> 24u32).to_f32()
+    for y in std.num.max(t, c.clip[1])..std.num.min(b, c.clip[3]) {
+        let row = (y * c.width).to_u64()
+        let straight = y >= t + corner && y < b - corner
+        let flat = straight || (rad.to_i32() < corner && y >= t + edge.to_i32() && y < b - edge.to_i32())
+        let x = std.num.max(l, c.clip[0])
+        let end = std.num.min(right, c.clip[2])
+        while x < end {
+            if flat && x == l + corner && x < right - corner {
+                let stop = std.num.min(end, right - corner)
+                if ia > 0.0 { for i in row + x.to_u64()..row + stop.to_u64() { c.px[i] = blend(c.px[i], inside, inside >> 24u32) } }
+                x = stop
+                continue
+            }
+            let dist = box_distance(x.to_f32() + 0.5, y.to_f32() + 0.5, cx, cy, hw, hh, rad)
+            let outer = std.f32.clamp(0.5 - dist, 0.0, 1.0)
+            if outer > 0.0 {
+                let i = row + x.to_u64()
+                let inner = if edge > 0.0 { std.f32.clamp(0.5 - dist - edge, 0.0, 1.0) } else { outer }
+                if ia > 0.0 { c.px[i] = blend(c.px[i], inside, (outer * ia + 0.5).to_u32()) }
+                if outer > inner { c.px[i] = blend(c.px[i], border, ((outer - inner) * ba + 0.5).to_u32()) }
+            }
+            x += 1i32
+        }
+    }
+}
+
+/// The blurred shadow of a box with round corners.
+pub fn Canvas.shadow(mut c: Canvas, r: Rect, radius: f32, down: f32, blur: f32, alpha: f32) {
+    let s = c.scale
+    let hw = r.w * s * 0.5
+    let hh = r.h * s * 0.5
+    let cx = r.x * s + hw
+    let cy = (r.y + down) * s + hh
+    let spread = blur * s
+    let from_y = std.num.max(((r.y + down) * s - spread).to_i32(), c.clip[1])
+    let to_y = std.num.min(((r.bottom() + down) * s + spread).to_i32(), c.clip[3])
+    let from_x = std.num.max((r.x * s - spread).to_i32(), c.clip[0])
+    let to_x = std.num.min((r.right() * s + spread).to_i32(), c.clip[2])
+    for y in from_y..to_y {
+        let row = (y * c.width).to_u64()
+        for x in from_x..to_x {
+            let d = box_distance(x.to_f32() + 0.5, y.to_f32() + 0.5, cx, cy, hw, hh, radius * s)
+            // Close to the fall of a Gaussian blur of deviation blur / 2.
+            let t = std.f32.clamp(0.5 - d / (spread * 1.6), 0.0, 1.0)
+            let a = t * t * (3.0 - 2.0 * t) * alpha
+            let i = row + x.to_u64()
+            if a > 0.002 { c.px[i] = blend(c.px[i], 0u32, (a * 255.0 + 0.5).to_u32()) }
+        }
+    }
+}
+
+/// Paint a mask with a colour. `written` corrects its weight as text.
+fn Canvas.mask_at(mut c: Canvas, g: Glyph, x: i32, y: i32, colour: u32, written: bool) {
+    let strength = colour >> 24u32
+    let tone = tone_of(colour) * 256u64
+    let x0 = std.num.max(x, c.clip[0])
+    let x1 = std.num.min(x + g.width, c.clip[2])
+    if x0 >= x1 { return }
+    for py in std.num.max(y, c.clip[1])..std.num.min(y + g.height, c.clip[3]) {
+        let from = g.at + ((py - y) * g.width + x0 - x).to_u64()
+        let to = (py * c.width + x0).to_u64()
+        for i in 0u64..(x1 - x0).to_u64() {
+            let raw = c.fonts.masks[from + i]
+            let m = if written { c.tones[tone + raw.to_u64()].to_u32() } else { raw.to_u32() }
+            if m > 0u32 { c.px[to + i] = blend(c.px[to + i], colour, if strength == 255u32 { m } else { m * strength / 255u32 }) }
+        }
+    }
+}
+
+pub fn Canvas.shape(mut c: Canvas, text: str, style: Style) -> Shaped needs { Win } { c.fonts.shape(text, style.face, style.size * c.scale) }
+
+/// Width of a line of text.
+pub fn Canvas.measure(mut c: Canvas, text: str, style: Style) -> f32 needs { Win } { c.shape(text, style).width / c.scale }
+
+fn Canvas.draw_items(mut c: Canvas, items: [Placed], x: f32, y: f32, style: Style, colour: u32) needs { Win } {
+    let size = style.size * c.scale
+    let ascent = std.f32.round(ASCENT * size)
+    let descent = std.f32.round(DESCENT * size)
+    let base = (std.f32.round(y * c.scale) + ascent + std.f32.floor((style.line * c.scale - ascent - descent) / 2.0)).to_i32()
+    let origin = x * c.scale
+    for p in items {
+        if p.code <= 32u32 { continue }
+        // The nearest quarter of a pixel.
+        let at = origin + p.x + 0.125
+        let whole = std.f32.floor(at)
+        if p.glyph != 0u32 {
+            let quarter = ((at - whole) * 4.0).to_u32()
+            let g = c.fonts.raster(style.face, p.glyph, size, quarter)
+            c.mask_at(g, whole.to_i32() + g.left, base - g.top, colour, true)
+        } else {
+            let g = c.fonts.borrowed(p.code, size)
+            c.mask_at(g, std.f32.round(origin + p.x).to_i32() + g.left, base - g.top, colour, true)
+        }
+    }
+}
+
+/// Write one line. It ends in "…" when it does not fit in `room`. Returns how wide it is.
+pub fn Canvas.text(mut c: Canvas, x: f32, y: f32, text: str, style: Style, colour: u32, room: f32) -> f32 needs { Win } {
+    let shaped = c.shape(text, style)
+    c.said.push(Said { r: rect(x, y, std.f32.min(shaped.width / c.scale, room), style.line), text: "$text" })
+    let most = room * c.scale
+    if shaped.width <= most + 0.5 {
+        c.draw_items(shaped.items.view_of(), x, y, style, colour)
+        return shaped.width / c.scale
+    }
+    let dots = c.shape("…", style)
+    let fits: u64 = 0u64
+    for i in 0u64..shaped.items.len() { if shaped.items[i].x + dots.width <= most { fits = i } else { break } }
+    let end = shaped.items[fits].x
+    c.draw_items(shaped.items.view_of()[0u64..fits], x, y, style, colour)
+    c.draw_items(dots.items.view_of(), x + end / c.scale, y, style, colour)
+    (end + dots.width) / c.scale
+}
+
+/// Write one line in the middle of the height of `r`.
+pub fn Canvas.label(mut c: Canvas, r: Rect, text: str, style: Style, colour: u32) -> f32 needs { Win } {
+    c.text(r.x, r.y + (r.h - style.line) * 0.5, text, style, colour, r.w)
+}
+
+/// Bytes where each line of a text of several lines starts and ends.
+@derive(Copy) pub struct Line { from: u64, to: u64 }
+
+/// Split a text in lines that fit in `room`, at the spaces when there are any.
+pub fn Canvas.wrap(mut c: Canvas, text: str, style: Style, room: f32, most: u64) -> Vec<Line> needs { Win } {
+    let lines: Vec<Line> = []
+    let start: u64 = 0u64
+    let width = room * c.scale
+    while start <= text.len() && lines.len() < most {
+        let end = start
+        while end < text.len() && text.byte(end) != 10u8 { end += 1u64 }
+        let stop = if end > start && text.byte(end - 1u64) == 13u8 { end - 1u64 } else { end }
+        let shaped = c.shape(text[start..stop], style)
+        let from: u64 = 0u64
+        let at: f32 = 0.0
+        let space: u64 = 0u64
+        for i in 0u64..shaped.items.len() {
+            let after = if i + 1u64 < shaped.items.len() { shaped.items[i + 1u64].x } else { shaped.width }
+            let code = shaped.items[i].code
+            if after - at > width && code != 32u32 && i > from {
+                let cut_at = if space > from { space } else { i }
+                lines.push(Line { from: start + shaped.items[from].byte, to: start + shaped.items[cut_at].byte })
+                if lines.len() >= most { return lines }
+                from = cut_at
+                at = shaped.items[cut_at].x
+            }
+            if code == 32u32 || code == 0u32 || code == 45u32 { space = i + 1u64 }
+        }
+        lines.push(Line { from: start + if from < shaped.items.len() { shaped.items[from].byte } else { 0u64 }, to: stop })
+        start = end + 1u64
+    }
+    lines
+}
+
+pub fn Canvas.icon(mut c: Canvas, icon: Icon, x: f32, y: f32, size: f32, colour: u32) {
+    let side = std.num.max(c.snap(size), 1i32)
+    let key = icon.number() * 65536u64 + side.to_u64()
+    let drawn = if c.icons.lookup(key) is .Some(known) { known } else { c.draw_icon(icon, side, key) }
+    c.mask_at(drawn, c.snap(x), c.snap(y), colour, false)
+}
+
+fn Canvas.draw_icon(mut c: Canvas, icon: Icon, side: i32, key: u64) -> Glyph {
+    let at = c.fonts.masks.len()
+    let n = side.to_u64()
+    let image: Option<svg.Surface> = try { .Some(svg.render(std.bytes.of_str(icon_svg(icon)).view_of(), n, n)?) } catch { _ => .None }
+    if move image is .Some(s) { for i in 0u64..n * n { c.fonts.masks.push(s.pixels[i * 4u64 + 3u64]) } }
+    else { for _ in 0u64..n * n { c.fonts.masks.push(0u8) } }
+    let made = Glyph { width: side, height: side, left: 0i32, top: 0i32, at, advance: 0.0 }
+    c.icons.insert(key, made)
+    made
+}
+
+/// Paint an image over `r`, averaging the pixels when it gets smaller.
+pub fn Canvas.picture(mut c: Canvas, p: Picture, r: Rect, radius: f32) {
+    let l = c.snap(r.x)
+    let t = c.snap(r.y)
+    let w = c.snap(r.right()) - l
+    let h = c.snap(r.bottom()) - t
+    if w <= 0i32 || h <= 0i32 || p.width <= 0i32 { return }
+    let kx = p.width.to_f32() / w.to_f32()
+    let ky = p.height.to_f32() / h.to_f32()
+    let whole = p.width == w && p.height == h
+    let hw = w.to_f32() * 0.5
+    let hh = h.to_f32() * 0.5
+    let rad = radius * c.scale
+    for y in std.num.max(t, c.clip[1])..std.num.min(t + h, c.clip[3]) {
+        for x in std.num.max(l, c.clip[0])..std.num.min(l + w, c.clip[2]) {
+            let v = if whole { p.px[((y - t) * p.width + x - l).to_u64()] } else { sample(p, (x - l).to_f32() * kx, (y - t).to_f32() * ky, kx, ky) }
+            let alpha = v >> 24u32
+            if rad > 0.0 { alpha = (alpha.to_f32() * std.f32.clamp(0.5 - box_distance((x - l).to_f32() + 0.5, (y - t).to_f32() + 0.5, hw, hh, hw, hh, rad), 0.0, 1.0)).to_u32() }
+            let i = (y * c.width + x).to_u64()
+            if alpha > 0u32 { c.px[i] = blend(c.px[i], v, alpha) }
+        }
+    }
+}
+
+/// The colour of the area of `kx` by `ky` pixels that starts at a point, or between pixels when
+/// the image gets larger.
+fn sample(p: Picture, x: f32, y: f32, kx: f32, ky: f32) -> u32 {
+    let sw = std.f32.max(kx, 1.0)
+    let sh = std.f32.max(ky, 1.0)
+    let x0 = std.f32.max(x + (kx - sw) * 0.5, 0.0)
+    let y0 = std.f32.max(y + (ky - sh) * 0.5, 0.0)
+    let x1 = std.f32.min(x0 + sw, p.width.to_f32())
+    let y1 = std.f32.min(y0 + sh, p.height.to_f32())
+    let sum: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let all: f32 = 0.0
+    for iy in y0.to_i32()..std.f32.ceil(y1).to_i32() {
+        let fy = iy.to_f32()
+        let wy = std.f32.min(fy + 1.0, y1) - std.f32.max(fy, y0)
+        for ix in x0.to_i32()..std.f32.ceil(x1).to_i32() {
+            let fx = ix.to_f32()
+            let weight = wy * (std.f32.min(fx + 1.0, x1) - std.f32.max(fx, x0))
+            let v = p.px[(iy * p.width + ix).to_u64()]
+            let a = (v >> 24u32).to_f32() * weight
+            all += weight
+            sum[0] += a
+            sum[1] += ((v >> 16u32) & 255u32).to_f32() * a
+            sum[2] += ((v >> 8u32) & 255u32).to_f32() * a
+            sum[3] += (v & 255u32).to_f32() * a
+        }
+    }
+    if sum[0] <= 0.0 || all <= 0.0 { return 0u32 }
+    ((sum[0] / all + 0.5).to_u32() << 24u32) | ((sum[1] / sum[0] + 0.5).to_u32() << 16u32) | ((sum[2] / sum[0] + 0.5).to_u32() << 8u32) | (sum[3] / sum[0] + 0.5).to_u32()
+}
