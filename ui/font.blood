@@ -22,7 +22,7 @@ pub const CODE: Style = Style { face: MONO, size: 12.0, line: 18.0 }
 pub const KEY: Style = Style { face: MEDIUM, size: 11.0, line: 14.0 }
 
 /// Where the tables of a font start.
-@derive(Copy) struct Tables { cmap: u64, glyf: u64, loca: u64, hmtx: u64, metrics: u64, kern: [u64; 4], lookups: [u64; 4], kerns: u64, liga: u64 }
+@derive(Copy) struct Tables { cmap: u64 = 0u64, glyf: u64 = 0u64, loca: u64 = 0u64, hmtx: u64 = 0u64, metrics: u64 = 0u64, kern: [u64; 4] = [0u64; 4], lookups: [u64; 4] = [0u64; 4], kerns: u64 = 0u64, liga: u64 = 0u64 }
 
 @derive(Copy) pub struct Glyph { width: i32, height: i32, left: i32, top: i32, at: u64, advance: f32 }
 
@@ -82,27 +82,34 @@ fn unpack_face(data: [u8], expected: u64) -> Vec<u8> {
     try { std.compress.deflate.inflate_raw(data, expected)? } catch { _ => [] }
 }
 
+pub fn geist_medium_bytes() -> Vec<u8> { unpack_face(GEIST_MEDIUM_Z, GEIST_MEDIUM_LEN) }
+
+pub fn Fonts.new() -> Fonts { Fonts { faces: [[], [], []], tables: [Tables {}, Tables {}, Tables {}] } }
+
+/// Decompress one Geist face on first use so unused faces (such as Mono) pay zero RAM and zero startup time.
+pub fn Fonts.ensure(mut f: Fonts, face: u32) {
+    let i = face.to_u64()
+    if f.faces[i].len() > 0u64 { return }
+    let bytes = match face {
+        0u32 => unpack_face(GEIST_REGULAR_Z, GEIST_REGULAR_LEN)
+        1u32 => unpack_face(GEIST_MEDIUM_Z, GEIST_MEDIUM_LEN)
+        _ => unpack_face(GEIST_MONO_Z, GEIST_MONO_LEN)
+    }
+    f.tables[i] = tables_of(bytes.view_of())
+    f.faces[i] = move bytes
+}
+
+pub fn Fonts.ready(mut f: Fonts) { f.ensure(REGULAR); f.ensure(MEDIUM) }
+
 test "font: embedded Geist faces decompress cleanly" {
     let f = Fonts.new()
     f.ready()
-    assert f.faces.len() == 3u64
     assert f.faces[0].len() == GEIST_REGULAR_LEN
     assert f.faces[1].len() == GEIST_MEDIUM_LEN
+    assert f.faces[2].len() == 0u64
+    f.ensure(MONO)
     assert f.faces[2].len() == GEIST_MONO_LEN
     assert f.glyph_of(REGULAR, 65u32) > 0u32
-}
-
-pub fn geist_medium_bytes() -> Vec<u8> { unpack_face(GEIST_MEDIUM_Z, GEIST_MEDIUM_LEN) }
-
-pub fn Fonts.new() -> Fonts { Fonts {} }
-
-pub fn Fonts.ready(mut f: Fonts) {
-    if f.faces.len() > 0u64 { return }
-    let r = unpack_face(GEIST_REGULAR_Z, GEIST_REGULAR_LEN)
-    let m = unpack_face(GEIST_MEDIUM_Z, GEIST_MEDIUM_LEN)
-    let o = unpack_face(GEIST_MONO_Z, GEIST_MONO_LEN)
-    f.tables = [tables_of(r.view_of()), tables_of(m.view_of()), tables_of(o.view_of())]
-    f.faces = [move r, move m, move o]
 }
 
 /// The glyph of a character, or zero when the font lacks it.

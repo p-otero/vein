@@ -1,0 +1,139 @@
+name: CI
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths-ignore:
+      - "**/*.md"
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**/*.md"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.19"
+
+jobs:
+  # Blood 0.0.19 has no prebuilt Windows release archive yet, so emit the Windows
+  # LLVM IR on Linux once and cache it per Blood version.
+  blood-ir:
+    name: Emit Blood Windows IR
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Check cached Windows IR
+        id: ir-cache
+        uses: actions/cache@v4
+        with:
+          path: ir-win
+          key: blood-ir-win-${{ env.BLOOD_VERSION }}
+
+      - name: Emit Windows IR from Linux Blood
+        if: steps.ir-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" -o blood.tar.gz
+          mkdir -p blood-linux
+          tar -xzf blood.tar.gz -C blood-linux --strip-components=1
+          export PATH="$PWD/blood-linux/bin:$PATH"
+          git clone --depth 1 --branch "v${BLOOD_VERSION}" https://github.com/anomalyco/blood.git blood-src
+          cd blood-src
+          blood load .
+          blood build blood.drive.main --emit ir --target x86_64-pc-windows-msvc -o "$GITHUB_WORKSPACE/ir-win"
+
+      - name: Upload Windows IR
+        uses: actions/upload-artifact@v4
+        with:
+          name: blood-ir-win-${{ env.BLOOD_VERSION }}
+          path: ir-win
+          retention-days: 1
+
+  windows:
+    name: Windows quality gates
+    needs: blood-ir
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    defaults:
+      run:
+        shell: powershell
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Restore cached Blood Windows toolchain
+        id: blood-cache
+        uses: actions/cache@v4
+        with:
+          path: C:\blood-win
+          key: blood-win-x64-${{ env.BLOOD_VERSION }}
+
+      - name: Download Windows IR
+        if: steps.blood-cache.outputs.cache-hit != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: blood-ir-win-${{ env.BLOOD_VERSION }}
+          path: C:\ir-win
+
+      - name: Bootstrap Blood on Windows (once per Blood version)
+        if: steps.blood-cache.outputs.cache-hit != 'true'
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) { throw "Visual Studio C++ Build Tools not found" }
+          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+
+          cmd /c "call `"$vcvars`" && powershell -NoProfile -ExecutionPolicy Bypass -File C:\ir-win\bootstrap.ps1"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          git clone -c core.autocrlf=false -c core.eol=lf -c core.symlinks=false --depth 1 --branch "v$env:BLOOD_VERSION" https://github.com/anomalyco/blood.git C:\blood-src
+          New-Item -ItemType Directory -Force C:\blood-win | Out-Null
+          cmd /c "call `"$vcvars`" && cd /d C:\blood-src && C:\ir-win\blood0.exe load . && C:\ir-win\blood0.exe build blood.drive.main -o C:\blood-win\blood.exe && C:\blood-win\blood.exe build --std-store C:\blood-win\std-store"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Configure Visual Studio & Blood environment
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+          $envDump = cmd /c "call `"$vcvars`" >nul && set"
+          foreach ($line in $envDump) {
+            if ($line -match '^([^=]+)=(.*)$') {
+              $k = $Matches[1]; $v = $Matches[2]
+              if ($k -in @('INCLUDE','LIB','LIBPATH','WindowsSdkDir','WindowsSDKVersion','VCToolsInstallDir')) {
+                "$k=$v" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+              }
+              if ($k -eq 'Path') {
+                $v -split ';' | Where-Object { $_ } | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              }
+            }
+          }
+          "C:\blood-win" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "BLOOD_STD_STORE=C:\blood-win\std-store" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Tests
+        run: blood test
+
+      - name: Release build & package
+        if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+        run: ./scripts/build.ps1 -Version "0.0.0-ci"
+
+      - name: Verify GUI subsystem
+        if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+        run: ./scripts/verify-gui-subsystem.ps1 -Exe "dist\vein.exe"
+
+      - name: Build installer
+        if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+        run: ./scripts/build-installer.ps1 -Version "0.0.0-ci" -Exe "dist\vein.exe"

@@ -18,17 +18,23 @@ Measured on Windows 11 (Ryzen 7 9800X3D) with the exact same dataset (600 clipbo
 
 | Metric | EskaisRun (Rust + Rune) | Vein (Blood) |
 |---|---|---|
-| Private memory, hidden at startup | 7.8 MB | **4.1 MB** |
-| Private memory, window open | 19.4 MB | **6.5 MB** |
-| Private memory, 1920×1080 image preview | 25.0 MB | **7.5 MB** |
+| Private memory, hidden at startup | 7.8 MB | **4.0 MB** |
+| Private memory, window open | 19.4 MB | **6.3 MB** |
+| Private memory, 1920×1080 image preview | 25.0 MB | **7.8 MB** |
 | Private memory, hidden after use | 11.5 MB | **5.1 MB** |
 | Open idle CPU (while caret blinks) | 0.05 % | **0.06 %** |
-| Startup to first painted content | 45.1 ms | **28.8 ms** |
+| Startup to first painted content | 45.1 ms | **27.7 ms** |
 | Reopen to first painted content | 14.2 ms | **6.1 ms** |
 | Keystroke to updated list pixels | 10.7 ms (p90: 13.9) | **4.7 ms** (p90: 5.5) |
 | Child processes | 0 | **0** |
-| Executable size | 27.7 MiB | **2.89 MiB** |
+| Executable size | 27.7 MiB | **2.34 MiB** |
 | Clean release build | ~220 s | **6.8 s** |
+
+## Install
+
+Download `Vein-<version>-setup.exe` (or the standalone `vein.exe`) from [Releases](https://github.com/p-otero/vein/releases/latest).
+
+The installer installs per-user into `%LOCALAPPDATA%\Programs\Vein` (no administrator privileges required), keeps your data in `%LOCALAPPDATA%\Vein`, and can optionally register Vein to start with Windows.
 
 ## Features
 
@@ -57,7 +63,9 @@ vein/
 ├── capture/               Screen capture overlay, annotations, HDR helper and scrolling stitcher
 ├── platform/              Win32 bindings, hotkeys, tray, clipboard, app discovery, Windows Search, WinRT OCR
 ├── assets/                Application icon (vein.png, vein.ico)
-└── scripts/               Windows build and PE packaging scripts
+├── installer/             Inno Setup script (vein.iss)
+├── scripts/               Windows build, PE packaging, GUI verification and installer scripts
+└── .github/workflows/     CI and automated release pipelines
 ```
 
 ## Build
@@ -70,6 +78,12 @@ blood test
 
 # Build dist\vein.exe
 .\scripts\build.ps1
+
+# Verify GUI subsystem
+.\scripts\verify-gui-subsystem.ps1 -Exe dist\vein.exe
+
+# Build per-user Inno Setup installer (requires Inno Setup 6)
+.\scripts\build-installer.ps1
 ```
 
 ## Status

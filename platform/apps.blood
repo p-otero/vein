@@ -211,7 +211,7 @@ fn cached_icon(file: str) -> Option<Picture> needs { std.sys.Fs } {
     try {
         if !std.sys.Fs.exists(file)? { return .None }
         let bytes = std.sys.Fs.read(file)?
-        .Some(reduced(image.decode(bytes.view_of(), image_caps())?, ICON_PIXELS, ICON_PIXELS))
+        .Some(reduced(image.png_decode(bytes.view_of(), image_caps(), .Libpng)?, ICON_PIXELS, ICON_PIXELS))
     } catch { _ => { let _ = try std.sys.Fs.remove(file); .None } }
 }
 

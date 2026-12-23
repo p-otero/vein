@@ -41,7 +41,7 @@ def node(key, value=b'', children=(), is_text=False):
     return struct.pack('<HHH', len(buf), len(value) // 2 if is_text else len(value), 1 if is_text else 0) + buf[6:]
 
 s = lambda a, b: node(a, (b + '\0').encode('utf-16le'), is_text=True)
-a, b, c = map(int, version.split('.')[:3])
+a, b, c = map(int, version.split('-')[0].split('.')[:3])
 fixed = struct.pack('<13I', 0xFEEF04BD, 0x10000, a << 16 | b, c << 16, a << 16 | b, c << 16, 0x3F, 0, 0x40004, 1, 0, 0, 0)
 put(16, 1, node('VS_VERSION_INFO', fixed, [
     node('StringFileInfo', b'', [

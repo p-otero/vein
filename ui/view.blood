@@ -199,39 +199,41 @@ fn Look.keys(mut v: Look, keys: str, right: f32, middle: f32) -> f32 needs { Win
     let i = names.len()
     while i > 0u64 {
         i -= 1u64
-        let w = v.c.measure(names[i], KEY)
+        let shaped = v.c.shape(names[i], KEY)
+        let w = shaped.width / v.c.scale
         let cap = std.f32.max(w + 12.0, 20.0)
         x -= cap
         v.c.round(rect(x, middle - 10.0, cap, 20.0), 6.0, MUTED, KEY_BORDER)
-        let _ = v.c.text(x + (cap - w) * 0.5, middle - 7.0, names[i], KEY, MUTED_FOREGROUND, 200.0)
+        let _ = v.c.text_shaped(x + (cap - w) * 0.5, middle - 7.0, shaped, names[i], KEY, MUTED_FOREGROUND, 200.0)
         if i > 0u64 { x -= 4.0 }
     }
     right - x
 }
 
 fn Look.badge(mut v: Look, text: str, right: f32, middle: f32) -> f32 needs { Win } {
-    let w = v.c.measure(text, LABEL)
+    let shaped = v.c.shape(text, LABEL)
+    let w = shaped.width / v.c.scale
     let r = rect(right - w - 16.0, middle - 10.0, w + 16.0, 20.0)
     v.c.round(r, 10.0, MUTED, KEY_BORDER)
-    let _ = v.c.text(r.x + 8.0, middle - 8.0, text, LABEL, FOREGROUND, w + 1.0)
+    let _ = v.c.text_shaped(r.x + 8.0, middle - 8.0, shaped, text, LABEL, FOREGROUND, w + 1.0)
     r.w
 }
 
 /// A text that ends at `right`. Returns how wide it is.
 fn Look.right_text(mut v: Look, text: str, right: f32, middle: f32, style: Style, colour: u32) -> f32 needs { Win } {
-    let w = v.c.measure(text, style)
-    let _ = v.c.text(right - w, middle - style.line * 0.5, text, style, colour, w + 1.0)
+    let shaped = v.c.shape(text, style)
+    let w = shaped.width / v.c.scale
+    let _ = v.c.text_shaped(right - w, middle - style.line * 0.5, shaped, text, style, colour, w + 1.0)
     w
 }
 
 /// Two texts in a row that share the room: when it is short, each one loses in proportion.
 fn Look.pair(mut v: Look, x: f32, right: f32, middle: f32, first: str, style: Style, second: str) needs { Win } {
-    let a = v.c.measure(first, style)
-    let b = if second.len() == 0u64 { 0.0 } else { v.c.measure(second, CAPTION) }
-    // The first one takes the room it needs, and the other what is left.
+    let sa = v.c.shape(first, style)
+    let a = sa.width / v.c.scale
     let less = std.f32.max(a + 8.0 - (right - x), 0.0)
-    let _ = v.c.text(x, middle - style.line * 0.5, first, style, FOREGROUND, a - less + 0.01)
-    if b > 0.0 {
+    let _ = v.c.text_shaped(x, middle - style.line * 0.5, sa, first, style, FOREGROUND, a - less + 0.01)
+    if second.len() > 0u64 {
         let from = x + a - less + 8.0
         let _ = v.c.text(from, middle - 8.0, second, CAPTION, MUTED_FOREGROUND, right - from)
     }

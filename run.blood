@@ -754,7 +754,7 @@ fn scroll_image(k: Lanes, zone: Zone) needs { Win, Desk, Uia } {
 fn preview_image(file: str) -> Preview needs { std.sys.Fs } {
     try {
         let bytes = std.sys.Fs.read(file)?
-        let whole = image.decode(bytes.view_of(), image_caps())?
+        let whole = image.png_decode(bytes.view_of(), image_caps(), .Libpng)?
         .Image(reduced(whole, 880u32, 640u32))
     } catch { _ => .Failed("The image cannot be read") }
 }
@@ -762,7 +762,7 @@ fn preview_image(file: str) -> Preview needs { std.sys.Fs } {
 fn copy_image(k: Lanes, file: str, paste: bool) needs { std.sys.Fs, Win, Uia } {
     try {
         let png = std.sys.Fs.read(file)?
-        let dib = dib_of(image.decode(png.view_of(), image_caps())?)
+        let dib = dib_of(image.png_decode(png.view_of(), image_caps(), .Libpng)?)
         k.tell(.Bitmap(move png, move dib, paste))
     } catch { _ => k.tell(.Status("The image cannot be read")) }
 }

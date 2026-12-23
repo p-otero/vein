@@ -72,7 +72,13 @@ pub fn Canvas.invalidate(mut c: Canvas) { c.row_hash.clear() }
 @overflow(wrap)
 fn hash_row(px: [u32], from: u64, n: u64) -> u32 {
     let h: u32 = 2166136261u32
-    for i in 0u64..n { h = (h ^ px[from + i]) * 16777619u32 }
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        h = (h ^ px[from + i]) * 16777619u32
+        h = (h ^ px[from + i + 2u64]) * 16777619u32
+        i += 4u64
+    }
+    while i < n { h = (h ^ px[from + i]) * 16777619u32; i += 1u64 }
     h
 }
 
@@ -244,7 +250,7 @@ fn Canvas.mask_at(mut c: Canvas, g: Glyph, x: i32, y: i32, colour: u32, written:
     }
 }
 
-pub fn Canvas.shape(mut c: Canvas, text: str, style: Style) -> Shaped needs { Win } { c.fonts.shape(text, style.face, style.size * c.scale) }
+pub fn Canvas.shape(mut c: Canvas, text: str, style: Style) -> Shaped needs { Win } { c.fonts.ensure(style.face); c.fonts.shape(text, style.face, style.size * c.scale) }
 
 /// Width of a line of text.
 pub fn Canvas.measure(mut c: Canvas, text: str, style: Style) -> f32 needs { Win } { c.shape(text, style).width / c.scale }
@@ -271,9 +277,8 @@ fn Canvas.draw_items(mut c: Canvas, items: [Placed], x: f32, y: f32, style: Styl
     }
 }
 
-/// Write one line. It ends in "…" when it does not fit in `room`. Returns how wide it is.
-pub fn Canvas.text(mut c: Canvas, x: f32, y: f32, text: str, style: Style, colour: u32, room: f32) -> f32 needs { Win } {
-    let shaped = c.shape(text, style)
+/// Write one already-shaped line without shaping it a second time.
+pub fn Canvas.text_shaped(mut c: Canvas, x: f32, y: f32, shaped: Shaped, text: str, style: Style, colour: u32, room: f32) -> f32 needs { Win } {
     c.said.push(Said { r: rect(x, y, std.f32.min(shaped.width / c.scale, room), style.line), text: "$text" })
     let most = room * c.scale
     if shaped.width <= most + 0.5 {
@@ -287,6 +292,12 @@ pub fn Canvas.text(mut c: Canvas, x: f32, y: f32, text: str, style: Style, colou
     c.draw_items(shaped.items.view_of()[0u64..fits], x, y, style, colour)
     c.draw_items(dots.items.view_of(), x + end / c.scale, y, style, colour)
     (end + dots.width) / c.scale
+}
+
+/// Write one line. It ends in "…" when it does not fit in `room`. Returns how wide it is.
+pub fn Canvas.text(mut c: Canvas, x: f32, y: f32, text: str, style: Style, colour: u32, room: f32) -> f32 needs { Win } {
+    let shaped = c.shape(text, style)
+    c.text_shaped(x, y, shaped, text, style, colour, room)
 }
 
 /// Write one line in the middle of the height of `r`.
