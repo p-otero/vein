@@ -23,14 +23,14 @@ Vein 0.1.1 and EskaisRun, measured in turns on Windows 11 (Ryzen 7 9800X3D) with
 | Private memory, 1920×1080 image preview | 25.2 MB | **7.7 MB** |
 | Private memory, hidden after use | 11.7 MB | **5.3 MB** |
 | Open idle CPU (while caret blinks) | 0.06 % | **0.06 %** |
-| Keystroke to updated list pixels | 9.9 ms (p90: 12.5) | **2.9 ms** (p90: 4.4) |
-| Startup to first painted content | ~58 ms | **~36 ms** |
-| Reopen to first painted content | ~17 ms | **~13 ms** |
+| Keystroke to updated list pixels | 9.0 ms (p90: 12.8) | **2.9 ms** (p90: 4.3) |
+| Startup to first painted content | 54 ms (p90: 60) | **37 ms** (p90: 43) |
+| Reopen to first painted content | 17 ms (p90: 20) | **10 ms** (p90: 15) |
 | Child processes | 0 | **0** |
 | Executable size | 27.71 MiB | **1.62 MiB** |
 | Clean release build, CPU time | 1,019 s | **29 s** |
 
-Medians. Other programs were running, so times only count the moments when the PC was calm; startup and reopen have few samples. Builds start from nothing, each with its published release profile, on the same 8 threads and without Blood's user cache: about 16 s on the clock for Vein and 7 to 8 minutes for EskaisRun, on a busy PC.
+Medians, with the PC calm: about 315 keystrokes, 15 starts and 26 to 37 reopenings of each. Builds start from nothing, each with its published release profile, on the same 8 threads and without Blood's user cache: about 16 s on the clock for Vein and 7 to 8 minutes for EskaisRun, on a busy PC.
 
 Typing a search in 0.1.1 takes about 58 % less CPU than in 0.1.0, with the same results in the same order.
 
