@@ -27,12 +27,12 @@ Measured on Windows 11 (Ryzen 7 9800X3D) with the exact same dataset (600 clipbo
 | Reopen to first painted content | 14.2 ms | **6.1 ms** |
 | Keystroke to updated list pixels | 10.7 ms (p90: 13.9) | **4.7 ms** (p90: 5.5) |
 | Child processes | 0 | **0** |
-| Executable size | 27.7 MiB | **2.34 MiB** |
-| Clean release build | ~220 s | **6.8 s** |
+| Executable size | 27.7 MiB | **1.95 MiB** |
+| Clean release build | ~220 s | **10.9 s** (`--opt s --lto full`) |
 
 ## Install
 
-Download `Vein-<version>-setup.exe` (or the standalone `vein.exe`) from [Releases](https://github.com/p-otero/vein/releases/latest).
+Download `Vein-<version>-setup.exe`, the Microsoft Store package `EskaisVein-<version>-x64.msix`, or the standalone `vein.exe` from [Releases](https://github.com/p-otero/vein/releases/latest).
 
 The installer installs per-user into `%LOCALAPPDATA%\Programs\Vein` (no administrator privileges required), keeps your data in `%LOCALAPPDATA%\Vein`, and can optionally register Vein to start with Windows.
 
@@ -64,7 +64,8 @@ vein/
 ├── platform/              Win32 bindings, hotkeys, tray, clipboard, app discovery, Windows Search, WinRT OCR
 ├── assets/                Application icon (vein.png, vein.ico)
 ├── installer/             Inno Setup script (vein.iss)
-├── scripts/               Windows build, PE packaging, GUI verification and installer scripts
+├── packaging/msix/        Microsoft Store MSIX manifest (p-otero.EskaisVein)
+├── scripts/               Windows build, PE packaging, GUI verification, installer and MSIX scripts
 └── .github/workflows/     CI and automated release pipelines
 ```
 
@@ -76,7 +77,7 @@ Requires a Windows x86-64 build of [Blood](https://github.com/anomalyco/blood) (
 # Run unit tests
 blood test
 
-# Build dist\vein.exe
+# Build dist\vein.exe (--release --opt s --lto full)
 .\scripts\build.ps1
 
 # Verify GUI subsystem
@@ -84,6 +85,9 @@ blood test
 
 # Build per-user Inno Setup installer (requires Inno Setup 6)
 .\scripts\build-installer.ps1
+
+# Build Microsoft Store MSIX package (requires Windows SDK makeappx.exe)
+.\scripts\build-msix.ps1
 ```
 
 ## Status

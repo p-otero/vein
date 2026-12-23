@@ -138,3 +138,7 @@ jobs:
       - name: Build installer
         if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
         run: ./scripts/build-installer.ps1 -Version "0.0.0-ci" -Exe "dist\vein.exe"
+
+      - name: Build Microsoft Store MSIX
+        if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+        run: ./scripts/build-msix.ps1 -Version "0.0.0-ci" -Exe "dist\vein.exe"

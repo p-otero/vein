@@ -74,7 +74,7 @@ jobs:
               if ($statusCode -ne 404) { throw }
           }
 
-          $requiredAssets = @("vein.exe", "vein.exe.sha256", "Vein-$version-setup.exe")
+          $requiredAssets = @("vein.exe", "vein.exe.sha256", "Vein-$version-setup.exe", "EskaisVein-$version-x64.msix")
           $existingAssets = @()
           if ($null -ne $release) {
               $existingAssets = @($release.assets | ForEach-Object { $_.name })
@@ -232,6 +232,13 @@ jobs:
           $installer = ./scripts/build-installer.ps1 -Version $env:RELEASE_VERSION -Exe "dist\vein.exe"
           "RELEASE_INSTALLER=$installer" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
+      - name: Build Microsoft Store MSIX
+        env:
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          $msix = ./scripts/build-msix.ps1 -Version $env:RELEASE_VERSION -Exe "dist\vein.exe"
+          "RELEASE_MSIX=$msix" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -275,7 +282,8 @@ jobs:
           foreach ($asset in @(
               @{ Path = $env:RELEASE_EXE; ContentType = "application/octet-stream" },
               @{ Path = $env:RELEASE_CHECKSUM; ContentType = "text/plain" },
-              @{ Path = $env:RELEASE_INSTALLER; ContentType = "application/octet-stream" }
+              @{ Path = $env:RELEASE_INSTALLER; ContentType = "application/octet-stream" },
+              @{ Path = $env:RELEASE_MSIX; ContentType = "application/octet-stream" }
           )) {
               $leafName = Split-Path $asset.Path -Leaf
               if ($existingAssets -contains $leafName) {

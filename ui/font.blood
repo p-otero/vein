@@ -29,10 +29,15 @@ pub const KEY: Style = Style { face: MEDIUM, size: 11.0, line: 14.0 }
 pub struct Fonts {
     faces: Vec<Vec<u8>> = []
     tables: Vec<Tables> = []
+    ascii_glyph: Vec<u32> = Vec.filled(384u64, 0u32)
+    ascii_adv: Vec<i32> = Vec.filled(384u64, 0i32)
+    ascii_liga: Vec<bool> = Vec.filled(384u64, false)
     glyphs: Map<u64, Glyph> = Map.new()
     /// How strongly each pixel of the cached glyphs is painted, one after the other.
     masks: Vec<u8> = []
     kerning: Map<u64, i32> = Map.new()
+    /// Reusable line buffer for zero-allocation text shaping and drawing.
+    scratch: Vec<Placed> = []
     area: Vec<f32> = []
 }
 
@@ -95,7 +100,19 @@ pub fn Fonts.ensure(mut f: Fonts, face: u32) {
         1u32 => unpack_face(GEIST_MEDIUM_Z, GEIST_MEDIUM_LEN)
         _ => unpack_face(GEIST_MONO_Z, GEIST_MONO_LEN)
     }
-    f.tables[i] = tables_of(bytes.view_of())
+    let t = tables_of(bytes.view_of())
+    let base = i * 128u64
+    let d = bytes.view_of()
+    for c in 0u64..128u64 {
+        let g = glyph_in(d, t.cmap, c.to_u32())
+        f.ascii_glyph[base + c] = g
+        if g != 0u32 {
+            let mi = std.num.min(g.to_u64(), t.metrics - 1u64)
+            f.ascii_adv[base + c] = u16_at(d, t.hmtx + mi * 4u64).to_i32()
+            f.ascii_liga[base + c] = t.liga > 0u64 && covered(d, t.liga + u16_at(d, t.liga + 2u64), g.to_u64()) is .Some(_)
+        }
+    }
+    f.tables[i] = t
     f.faces[i] = move bytes
 }
 
@@ -115,6 +132,7 @@ test "font: embedded Geist faces decompress cleanly" {
 /// The glyph of a character, or zero when the font lacks it.
 pub fn Fonts.glyph_of(f: Fonts, face: u32, c: u32) -> u32 {
     let i = face.to_u64()
+    if c < 128u32 { return f.ascii_glyph[i * 128u64 + c.to_u64()] }
     glyph_in(f.faces[i].view_of(), f.tables[i].cmap, c)
 }
 
@@ -520,47 +538,76 @@ fn joined_in(d: [u8], f: Fonts, face: u32, text: str, at: u64, glyph: u32) -> Op
     .None
 }
 
-/// Place the characters of a line. `size` is in pixels.
-pub fn Fonts.shape(mut f: Fonts, text: str, face: u32, size: f32) -> Shaped needs { Win } {
+/// Place the characters of a line into `f.scratch` without heap allocation. Returns width in pixels.
+pub fn Fonts.shape_scratch(mut f: Fonts, text: str, face: u32, size: f32) -> f32 needs { Win } {
+    f.scratch.clear()
+    let base = face.to_u64() * 128u64
     let scale = size / 1000.0
-    let items: Vec<Placed> = Vec.with_capacity(text.len())
     let x: f32 = 0.0
     let before: u32 = 0u32
     let at: u64 = 0u64
     while at < text.len() {
-        let c = text.scalar_at(at)
-        let next = at + std.text.scalar_len(text.byte(at))
+        let b0 = text.byte(at)
+        let c: u32 = if b0 < 128u8 { b0.to_u32() } else { text.scalar_at(at) }
+        let next = at + if b0 < 128u8 { 1u64 } else { std.text.scalar_len(b0) }
         if c == 9u32 {
-            // A tab goes to the next multiple of four spaces.
-            let stop = f.advance(face, f.glyph_of(face, 32u32)).to_f32() * scale * 4.0
-            items.push(Placed { glyph: 0u32, code: 0u32, x, byte: at })
+            let stop = f.ascii_adv[base + 32u64].to_f32() * scale * 4.0
+            f.scratch.push(Placed { glyph: 0u32, code: 0u32, x, byte: at })
             x = (std.f32.floor(x / stop + 0.01) + 1.0) * stop
             before = 0u32
         } else if is_invisible(c) {
-            items.push(Placed { glyph: 0u32, code: 0u32, x, byte: at })
+            f.scratch.push(Placed { glyph: 0u32, code: 0u32, x, byte: at })
+        } else if c < 128u32 {
+            let ci = base + c.to_u64()
+            let glyph = f.ascii_glyph[ci]
+            if glyph != 0u32 {
+                if before != 0u32 { x += f.kern(face, before, glyph).to_f32() * scale }
+                if f.ascii_liga[ci] && f.joined(face, text, at, glyph) is .Some(one) {
+                    let step = f.advance(face, one.0).to_f32() * scale / (one.1 - at).to_f32()
+                    f.scratch.push(Placed { glyph: one.0, code: c, x, byte: at })
+                    for i in at + 1u64..one.1 { f.scratch.push(Placed { glyph: 0u32, code: 1u32, x: x + step * (i - at).to_f32(), byte: i }) }
+                    x += step * (one.1 - at).to_f32()
+                    before = one.0
+                    at = one.1
+                    continue
+                }
+                f.scratch.push(Placed { glyph, code: c, x, byte: at })
+                x += f.ascii_adv[ci].to_f32() * scale
+            } else {
+                f.scratch.push(Placed { glyph: 0u32, code: c, x, byte: at })
+                x += f.borrowed(c, size).advance
+            }
+            before = glyph
         } else {
             let glyph = f.glyph_of(face, c)
             if glyph != 0u32 {
                 if before != 0u32 { x += f.kern(face, before, glyph).to_f32() * scale }
                 if f.joined(face, text, at, glyph) is .Some(one) {
                     let step = f.advance(face, one.0).to_f32() * scale / (one.1 - at).to_f32()
-                    items.push(Placed { glyph: one.0, code: c, x, byte: at })
-                    // The caret still stops between its characters.
-                    for i in at + 1u64..one.1 { items.push(Placed { glyph: 0u32, code: 1u32, x: x + step * (i - at).to_f32(), byte: i }) }
+                    f.scratch.push(Placed { glyph: one.0, code: c, x, byte: at })
+                    for i in at + 1u64..one.1 { f.scratch.push(Placed { glyph: 0u32, code: 1u32, x: x + step * (i - at).to_f32(), byte: i }) }
                     x += step * (one.1 - at).to_f32()
                     before = one.0
                     at = one.1
                     continue
                 }
-                items.push(Placed { glyph, code: c, x, byte: at })
+                f.scratch.push(Placed { glyph, code: c, x, byte: at })
                 x += f.advance(face, glyph).to_f32() * scale
             } else {
-                items.push(Placed { glyph: 0u32, code: c, x, byte: at })
+                f.scratch.push(Placed { glyph: 0u32, code: c, x, byte: at })
                 x += f.borrowed(c, size).advance
             }
             before = glyph
         }
         at = next
     }
-    Shaped { items: move items, width: x }
+    x
+}
+
+/// Place the characters of a line. `size` is in pixels.
+pub fn Fonts.shape(mut f: Fonts, text: str, face: u32, size: f32) -> Shaped needs { Win } {
+    let width = f.shape_scratch(text, face, size)
+    let items: Vec<Placed> = Vec.with_capacity(f.scratch.len())
+    for i in 0u64..f.scratch.len() { items.push(f.scratch[i]) }
+    Shaped { items: move items, width }
 }
