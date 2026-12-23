@@ -23,7 +23,7 @@ function Find-Iscc {
 $iscc = Find-Iscc
 if ([string]::IsNullOrEmpty($iscc)) {
     Write-Host "Inno Setup not found; installing JRSoftware.InnoSetup."
-    winget install --id JRSoftware.InnoSetup -e --silent --accept-package-agreements --accept-source-agreements
+    winget install --id JRSoftware.InnoSetup -e --silent --accept-package-agreements --accept-source-agreements | Out-Host
     $iscc = Find-Iscc
 }
 if ([string]::IsNullOrEmpty($iscc)) {
