@@ -307,7 +307,7 @@ fn Look.root(mut v: Look, mut l: Launcher) needs { Win } {
 }
 
 fn command_icon(c: CommandId) -> Icon {
-    match c { .AnnotateArea => .Pencil, .CaptureArea => .Crop, .CaptureScroll => .ArrowDown, .CaptureText => .ScanText, .ClipboardHistory => .ClipboardList, .SearchFiles => .FileSearch, .Settings => .Settings, .Snippets => .TextQuote }
+    match c { .AnnotateArea => .Pencil, .CaptureArea => .Crop, .CaptureScroll => .ArrowDown, .CaptureText => .ScanText, .ClipboardHistory => .ClipboardList, .RecordScreen => .Video, .SearchFiles => .FileSearch, .Settings => .Settings, .Snippets => .TextQuote }
 }
 
 fn Look.root_icon(mut v: Look, l: Launcher, item: RootItem, x: f32, y: f32) needs { Win } {

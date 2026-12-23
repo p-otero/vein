@@ -23,6 +23,18 @@ pub fn Moment.describe(m: Moment, at: i64) -> str {
     let ago = div_floor(m.now + m.offset, DAY) - day
     if ago <= 0i64 { return time }
     if ago == 1i64 { return "Yesterday $time" }
+    "${date_of(day)} $time"
+}
+
+/// `2026-12-22 14.05.09` in local time: a name for a file.
+pub fn Moment.file_stamp(m: Moment) -> str {
+    let local = m.now + m.offset
+    let day = div_floor(local, DAY)
+    let seconds = (local - day * DAY) / 1000i64
+    "${date_of(day)} ${two(seconds / 3600i64)}.${two(seconds / 60i64 % 60i64)}.${two(seconds % 60i64)}"
+}
+
+fn date_of(day: i64) -> str {
     // Gregorian date of a day counted from 1970-01-01 (Howard Hinnant's algorithm).
     let shifted = day + 719468i64
     let era = div_floor(shifted, 146097i64)
@@ -33,7 +45,7 @@ pub fn Moment.describe(m: Moment, at: i64) -> str {
     let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
     let month = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
     let year = yoe + era * 400i64 + if month <= 2i64 { 1i64 } else { 0i64 }
-    "$year-${two(month)}-${two(d)} $time"
+    "$year-${two(month)}-${two(d)}"
 }
 
 /// The first line of a text that is not empty, short enough for a list row.

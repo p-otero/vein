@@ -46,7 +46,7 @@ fn show_ask(a: Ask) -> str {
 
 test "launcher: root search ranks commands, applications and the web" {
     let l = sample_launcher()
-    assert l.root[0u64].id == "calc" && l.root.len() == 10u64
+    assert l.root[0u64].id == "calc" && l.root.len() == 11u64
     l.type_text("clip")
     assert l.root[0u64].id == "clipboard-history" && l.root[l.root.len() - 1u64].kind == .WebPage
     l.type_text("vsc")
@@ -55,6 +55,17 @@ test "launcher: root search ranks commands, applications and the web" {
     assert l.on_key(control(VK_ENTER), .None) && l.took("launch code true")
     assert l.on_key(press(VK_ESCAPE), .None) && l.input.text == "" && !l.took("hide")
     assert l.on_key(press(VK_ESCAPE), .None) && l.took("hide")
+}
+
+test "launcher: the command that records the screen also stops it" {
+    let l = sample_launcher()
+    l.type_text("record")
+    assert l.root[0u64].title == "Record Screen"
+    l.set_filming(true)
+    assert l.root[0u64].id == "record-screen" && l.root[0u64].title == "Stop Recording"
+    assert l.on_key(press(VK_ENTER), .None) && l.took("capture")
+    l.set_filming(false)
+    assert l.root[0u64].title == "Record Screen"
 }
 
 test "launcher: clipboard history groups, filters, pastes and asks twice before clearing" {

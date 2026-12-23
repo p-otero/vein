@@ -1,0 +1,116 @@
+/// What the PC is playing, for the sound of a recording.
+///
+/// Windows says nothing while nothing plays, and each piece comes with the time it was heard. That
+/// time decides where it goes in the video, so silences are filled in and nothing drifts.
+namespace vein
+
+/// How far a piece may be from where the last one ended before it is moved: 40 ms. Correcting
+/// less than that would be heard.
+const SOUND_SLACK: i64 = 1920i64
+/// How long to wait for sound before writing silence: 300 ms, in pieces of 100.
+const SOUND_WAIT: i64 = 14400i64
+const SILENCE_PIECE: i64 = 4800i64
+
+pub struct Listener {
+    client: u64 = 0u64
+    reader: u64 = 0u64
+    /// The speakers it listens to, and when to see whether the user has chosen others.
+    speakers: str = ""
+    look_at: i64 = 0i64
+    /// Whether the last thing written was sound, not silence.
+    flowing: bool = false
+}
+
+/// Silence to write before a piece that was heard at `want`, and how much of it to leave out.
+fn placed(want: i64, written: i64, flowing: bool) -> (i64, i64) {
+    let off = want - written
+    let slack = if flowing { SOUND_SLACK } else { 0i64 }
+    if off > slack { (off, 0i64) } else if off < 0i64 - slack { (0i64, 0i64 - off) } else { (0i64, 0i64) }
+}
+
+/// Where the sound goes now, or nothing without speakers. It has to be released.
+fn speakers_now() -> (u64, str) needs { Mem, Com, Ole } {
+    let all: [u64; 1] = [0u64]
+    if Ole.make(guid("bcde0395-e52f-467c-8e3d-c4579291692e"), 0u64, 23u32, guid("a95664d2-9614-4f35-a746-de8db63617e6"), mut all) < 0i32 { return (0u64, "") }
+    let device: [u64; 1] = [0u64]
+    let found = Com.pick(slot(all[0], 4u64), all[0], 0u32, 0u32, mut device) >= 0i32
+    release(all[0])
+    if !found { return (0u64, "") }
+    let name: [u64; 1] = [0u64]
+    (device[0], if Com.get(slot(device[0], 5u64), device[0], mut name) >= 0i32 { taken(name[0]) } else { "" })
+}
+
+pub fn Listener.close(mut s: Listener) needs { Mem, Com } {
+    release(s.reader)
+    release(s.client)
+    s.reader = 0u64
+    s.client = 0u64
+    s.speakers = ""
+}
+
+fn Listener.open(mut s: Listener, device: u64) -> bool needs { Mem, Com } {
+    let out: [u64; 1] = [0u64]
+    if Com.wake(slot(device, 3u64), device, guid("1cb9ad4c-dbfa-4c32-b178-c2f568a703b2"), 23u32, 0u64, mut out) < 0i32 { return false }
+    s.client = out[0]
+    // 16-bit stereo at 48 kHz: Windows converts whatever the speakers use.
+    let format: [u32; 5] = [0x20001u32, SOUND_RATE.to_u32(), SOUND_RATE.to_u32() * 4u32, 0x100004u32, 0u32]
+    if Com.tune(slot(s.client, 3u64), s.client, 0u32, 0x88020000u32, SECOND, 0i64, format, 0u64) < 0i32 { return false }
+    if Com.query(slot(s.client, 14u64), s.client, guid("c8adbd64-e71e-48a0-a4de-185c395cd317"), mut out) < 0i32 { return false }
+    s.reader = out[0]
+    Com.plain(slot(s.client, 10u64), s.client) >= 0i32
+}
+
+/// Follow the speakers the user has chosen: headphones can be plugged in at any time.
+fn Listener.look(mut s: Listener, now: i64) needs { Mem, Com, Ole } {
+    if now < s.look_at { return }
+    s.look_at = now + SECOND
+    let (device, name) = speakers_now()
+    if device == 0u64 { s.close(); return }
+    if s.reader == 0u64 || name != s.speakers {
+        s.close()
+        if s.open(device) { s.speakers = name.clone() } else { s.close() }
+    }
+    release(device)
+}
+
+/// Write what was heard since the last time. The video began at `start`.
+pub fn Listener.pump(mut s: Listener, mut m: Movie, start: i64, now: i64) needs { Mem, Com, Ole } fails { RecordError } {
+    s.look(now)
+    while s.reader != 0u64 {
+        let data: [u64; 1] = [0u64]
+        let n: [u32; 1] = [0u32]
+        let flags: [u32; 1] = [0u32]
+        let place: [u64; 1] = [0u64]
+        let when: [u64; 1] = [0u64]
+        let hr = Com.heard(slot(s.reader, 3u64), s.reader, mut data, mut n, mut flags, mut place, mut when)
+        // The speakers are gone. Look for others soon.
+        if hr < 0i32 { s.close(); break }
+        if n[0] == 0u32 { break }
+        let count = n[0].to_i64()
+        // Without a time that can be trusted it goes after the previous one.
+        let want = if (flags[0] & 4u32) != 0u32 { m.heard } else { (when[0].to_i64() - start) * SOUND_RATE / SECOND }
+        let (silence, skipped) = placed(want, m.heard, s.flowing)
+        m.hear(0u64, silence)?
+        if skipped < count {
+            m.hear(if (flags[0] & 2u32) != 0u32 { 0u64 } else { data[0] + skipped.to_u64() * 4u64 }, count - skipped)?
+            s.flowing = true
+        }
+        let _ = Com.set(slot(s.reader, 4u64), s.reader, n[0])
+    }
+    while (now - start) * SOUND_RATE / SECOND - m.heard > SOUND_WAIT { m.hear(0u64, SILENCE_PIECE)?; s.flowing = false }
+}
+
+/// Write what is left, up to the end of the video.
+pub fn Listener.finish(mut s: Listener, mut m: Movie, start: i64, end: i64) needs { Mem, Com, Ole } fails { RecordError } {
+    s.pump(mut m, start, end)?
+    m.hear(0u64, (end - start) * SOUND_RATE / SECOND - m.heard)?
+    s.close()
+}
+
+test "listen: sound goes where it was heard, and small differences are left alone" {
+    // The first piece is placed exactly, and what came before the video is left out.
+    assert placed(100i64, 0i64, false) == (100i64, 0i64) && placed(-480i64, 0i64, false) == (0i64, 480i64)
+    // While it flows, a few milliseconds are nothing.
+    assert placed(5000i64, 4800i64, true) == (0i64, 0i64) && placed(4700i64, 4800i64, true) == (0i64, 0i64)
+    assert placed(9600i64, 4800i64, true) == (4800i64, 0i64) && placed(0i64, 4800i64, true) == (0i64, 4800i64)
+}

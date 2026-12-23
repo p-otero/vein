@@ -131,21 +131,26 @@ pub struct Overlay {
     previous: u64
 }
 
+/// Let Windows draw with the font of the program, which only this process sees. Zero when it refuses.
+fn lend_font() -> u64 needs { Desk } {
+    let count: [u32; 1] = [0u32]
+    let medium = geist_medium_bytes()
+    Desk.add_font(medium.view_of(), medium.len().to_u32(), 0u64, mut count)
+}
+
 /// Open a capture. `closing` is a window that has just closed and must not appear in it.
 pub fn open_overlay(kind: CaptureKind, closing: bool) -> Option<Overlay> needs { Win, Mem, Ocr, Display, Desk } {
     // The window is gone from the screen once Windows has composed it again.
     if closing { let _ = Desk.compose(); let _ = Desk.compose() }
     let hdr = Helper {}
-    let has_hdr = kind != .Scroll && hdr_screens().len() > 0u64 && hdr.start(HDR_ARGUMENT)
+    let has_hdr = kind != .Scroll && kind != .Record && hdr_screens().len() > 0u64 && hdr.start(HDR_ARGUMENT)
     let shot = shot_now()
     if shot.px.len() == 0u64 { hdr.stop(); return .None }
     let screens = screens_now()
     let windows = windows_now(screens, shot.area)
-    let count: [u32; 1] = [0u32]
-    let medium = geist_medium_bytes()
     let o = Overlay {
         kind, s: Session { screens: move screens, windows: move windows, annotate: kind == .Annotate }, shot: move shot
-        font: Desk.add_font(medium.view_of(), medium.len().to_u32(), 0u64, mut count), hdr: move hdr, ready: !has_hdr, previous: Win.foreground()
+        font: lend_font(), hdr: move hdr, ready: !has_hdr, previous: Win.foreground()
     }
     let z = o.shot.area
     o.window = Win.create(0x88u32, wide(CLASS_NAME).view_of(), wide("Vein capture").view_of(), 0x80000000u32, z.left, z.top, z.width(), z.height(), 0u64, 0u64, Win.module(0u64), 0u64)
@@ -216,7 +221,7 @@ pub fn Overlay.close(mut o: Overlay, step: Step) -> Vec<u8> needs { Win, Mem, Oc
     let _ = Desk.destroy(o.window)
     let _ = Win.set_foreground(o.previous)
     let dib: Vec<u8> = []
-    if step == .Finish && o.kind != .Scroll {
+    if step == .Finish && o.kind != .Scroll && o.kind != .Record {
         // The picture does not wait long for the second copy.
         let waited: u32 = 0u32
         while o.hdr.process != 0u64 && !o.hdr_copied() && waited < 800u32 { Win.pause(5u32); waited += 5u32 }
@@ -230,4 +235,13 @@ pub fn Overlay.close(mut o: Overlay, step: Step) -> Vec<u8> needs { Win, Mem, Oc
     o.hdr.stop()
     if o.font != 0u64 { let _ = Desk.drop_font(o.font) }
     dib
+}
+
+test "capture: Windows takes the font of the texts" {
+    // Without its names, Windows refuses the font and draws with another one without a word.
+    provide { Desk } {
+        let font = lend_font()
+        assert font != 0u64
+        assert Desk.drop_font(font) != 0i32
+    }
 }

@@ -34,9 +34,18 @@ Medians, with the PC calm: about 315 keystrokes, 15 starts and 26 to 37 reopenin
 
 Typing a search in 0.1.1 takes about 58 % less CPU than in 0.1.0, with the same results in the same order.
 
+0.2.0 adds the screen recorder: the program grows to 1.68 MiB and the launcher uses the same memory. While it records, the separate process takes 170 MB for a small area and up to 290 MB for a whole 2560×1440 screen at 60 fps (RTX 5070 Ti, about 6.5 % of one core), all of it given back at the end.
+
 ## Install
 
-Download `Vein-<version>-setup.exe`, the Microsoft Store package `EskaisVein-<version>-x64.msix`, or the standalone `vein.exe` from [Releases](https://github.com/p-otero/vein/releases/latest).
+Download one of these from [Releases](https://github.com/p-otero/vein/releases/latest):
+
+- `Vein-<version>-setup.exe`, the installer. Recommended.
+- `vein.exe`, the program alone.
+
+The files are not signed yet, so Windows may show a blue **"Windows protected your PC"** notice the first time. Choose **More info** and then **Run anyway**. Each release includes `vein.exe.sha256` if you want to check `vein.exe` first (`Get-FileHash vein.exe`).
+
+`EskaisVein-<version>-x64.msix` is the package for the Microsoft Store. It is not signed, so Windows does not install it by double-clicking.
 
 `vein.exe` is one file and needs nothing installed besides Windows. The installer installs per-user into `%LOCALAPPDATA%\Programs\Vein` (no administrator privileges required), keeps your data in `%LOCALAPPDATA%\Vein`, and can optionally register Vein to start with Windows.
 
@@ -48,6 +57,7 @@ Download `Vein-<version>-setup.exe`, the Microsoft Store package `EskaisVein-<ve
 - **OCR in images** via Windows' built-in `Windows.Media.Ocr` (WinRT), making screenshots searchable by their text and allowing direct text copy.
 - **Screen capture & annotations** (area or window, HDR-aware) with arrows, boxes, freehand pen, text, redaction and notes.
 - **Scrolling screenshot**: select any scrollable region or window, automatically scroll and stitch newly revealed rows (handling sticky headers/footers and ignoring moving scrollbars; press `Esc` at any time to stop early and copy what was captured so far).
+- **Screen recording**: pick an area, a window or a whole screen and get an MP4 (H.264, up to 60 fps) with the pointer and the sound of the PC. Stop it with the same command or its hotkey, the clock on the screen or the tray icon; the file goes to `Videos\Vein` and to the clipboard, ready to paste. The recorder runs in a process of its own that ends with the recording. Limits: one screen at a time and not rotated, no microphone, and HDR content may look too bright.
 - **File search** via Windows Search Index, **snippets** with inline editor, **web search**, **action menu** (`Ctrl+K`) and **Settings** (`Ctrl+,`).
 - **Accessibility** via native Windows UI Automation (`uiautomationcore`).
 - **Local-first**: all data stays in `%LOCALAPPDATA%\Vein\vein.db`. The only network request checks GitHub Releases for new versions and can be disabled in Settings.
@@ -64,7 +74,7 @@ vein/
 ├── core/                  Domain state, launcher logic, Nucleo-compatible fuzzy matcher, text editing
 ├── storage/               winsqlite3.dll wrapper, schema, migrations and queries
 ├── ui/                    CPU 2D canvas, dirty-rect blitting, Geist TTF rasterizer (compressed), Lucide icons, UIA
-├── capture/               Screen capture overlay, annotations, HDR helper and scrolling stitcher
+├── capture/               Screen capture overlay, annotations, HDR helper, scrolling stitcher and screen recorder
 ├── platform/              Win32 bindings, hotkeys, tray, clipboard, app discovery, Windows Search, WinRT OCR
 ├── assets/                Application icon (vein.png, vein.ico)
 ├── installer/             Inno Setup script (vein.iss)

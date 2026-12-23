@@ -5,8 +5,9 @@ pub fn main() -> u8 {
         let hidden = false
         let reader = false
         let screens = false
-        for a in std.os.args() { if a == "--startup" { hidden = true } else if a == TEXT_ARGUMENT { reader = true } else if a == HDR_ARGUMENT { screens = true } }
+        let film = false
+        for a in std.os.args() { if a == "--startup" { hidden = true } else if a == TEXT_ARGUMENT { reader = true } else if a == HDR_ARGUMENT { screens = true } else if a == RECORD_ARGUMENT { film = true } }
         // Calling the functions of an object of Windows by their address asks for this.
-        provide { std.Unsafe } { provide { Com } { if reader { read_image_texts() } else if screens { copy_hdr_screens() } else { run(hidden) } } }
+        provide { std.Unsafe } { provide { Com } { if reader { read_image_texts() } else if screens { copy_hdr_screens() } else if film { record_screen() } else { run(hidden) } } }
     }
 }

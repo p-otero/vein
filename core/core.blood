@@ -2,11 +2,11 @@
 namespace vein
 
 /// Stable identifier of a built-in command.
-@derive(Copy, Eq) pub enum CommandId { AnnotateArea, CaptureArea, CaptureScroll, CaptureText, ClipboardHistory, SearchFiles, Settings, Snippets }
+@derive(Copy, Eq) pub enum CommandId { AnnotateArea, CaptureArea, CaptureScroll, CaptureText, ClipboardHistory, RecordScreen, SearchFiles, Settings, Snippets }
 
 @derive(Copy, Eq) pub enum View { Root, Clipboard, Files, Settings, Snippets }
 @derive(Copy, Eq) pub enum Origin { Root, Hotkey }
-@derive(Copy, Eq) pub enum CaptureKind { Copy, Annotate, Scroll, Text }
+@derive(Copy, Eq) pub enum CaptureKind { Copy, Annotate, Scroll, Text, Record }
 @derive(Copy, Eq) pub enum Target { View(View), Capture(CaptureKind) }
 @derive(Copy, Eq) pub enum RootKind { Application, Command, WebPage }
 
@@ -19,6 +19,7 @@ pub fn commands() -> Vec<CommandDef> {
         CommandDef { id: .CaptureScroll, key: "capture-scroll", name: "Scrolling Screenshot", target: .Capture(.Scroll) }
         CommandDef { id: .CaptureText, key: "capture-text", name: "Copy Text from Screen", target: .Capture(.Text) }
         CommandDef { id: .ClipboardHistory, key: "clipboard-history", name: "Clipboard History", target: .View(.Clipboard) }
+        CommandDef { id: .RecordScreen, key: "record-screen", name: "Record Screen", target: .Capture(.Record) }
         CommandDef { id: .SearchFiles, key: "search-files", name: "Search Files", target: .View(.Files) }
         CommandDef { id: .Settings, key: "settings", name: "Settings", target: .View(.Settings) }
         CommandDef { id: .Snippets, key: "snippets", name: "Snippets", target: .View(.Snippets) }

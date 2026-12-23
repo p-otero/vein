@@ -158,12 +158,13 @@ pub fn tray(h: u64, icon: u64, add: bool) -> bool needs { Win } {
     Win.notify(if add { 0u32 } else { 2u32 }, data.view_of()) != 0i32
 }
 
-pub enum TrayChoice { None, Open, Quit }
+pub enum TrayChoice { None, Open, StopFilm, Quit }
 
-pub fn tray_menu(h: u64) -> TrayChoice needs { Win } {
+pub fn tray_menu(h: u64, filming: bool) -> TrayChoice needs { Win } {
     let menu = Win.menu()
     if menu == 0u64 { return .None }
     let started = starts_with_windows()
+    if filming { let _ = Win.menu_item(menu, 0u32, 4u64, wide("Stop Recording").view_of()) }
     let _ = Win.menu_item(menu, 0u32, 1u64, wide("Open Vein").view_of())
     let _ = Win.menu_item(menu, if started { 8u32 } else { 0u32 }, 2u64, wide("Start with Windows").view_of())
     let _ = Win.menu_item(menu, 0x800u32, 0u64, wide("").view_of())
@@ -175,5 +176,5 @@ pub fn tray_menu(h: u64) -> TrayChoice needs { Win } {
     let _ = Win.post(h, 0u32, 0u64, 0i64)
     let _ = Win.drop_menu(menu)
     if choice == 2i32 { start_with_windows(!started) }
-    if choice == 1i32 { .Open } else if choice == 3i32 { .Quit } else { .None }
+    if choice == 1i32 { .Open } else if choice == 3i32 { .Quit } else if choice == 4i32 { .StopFilm } else { .None }
 }

@@ -3,7 +3,7 @@
 /// It touches neither Windows nor the disk. What has to happen outside goes to `asks`, in order.
 namespace vein
 
-pub const VERSION: str = "0.1.1"
+pub const VERSION: str = "0.2.0"
 const CLIP_LIMIT: u64 = 500u64
 const ROOT_LIMIT: u64 = 100u64
 const ICON_PREFETCH: u64 = 32u64
@@ -122,6 +122,8 @@ pub struct Launcher {
     filter: u64 = 0u64
     apps: Vec<App>
     commands: Vec<CommandState>
+    /// Whether the screen is being recorded: the same command stops it.
+    filming: bool = false
     root_all: Vec<RootItem> = []
     root_hays: Vec<str> = []
     root: Vec<RootItem> = []
@@ -348,9 +350,10 @@ fn Launcher.index_root(mut l: Launcher) {
     let hays: Vec<str> = []
     let defs = commands()
     for i in 0u64..defs.len() {
-        let extra = if defs[i].id == .CaptureText { " capture OCR" } else if defs[i].id == .CaptureScroll { " capture scroll long" } else if defs[i].target is .Capture(_) { " capture" } else { "" }
-        hays.push("${defs[i].name} Vein command$extra ${l.commands[i].alias}")
-        items.push(RootItem { kind: .Command, id: defs[i].key.clone(), title: defs[i].name.clone(), alias: l.commands[i].alias.clone(), uses: l.commands[i].uses, used: l.commands[i].used })
+        let extra = if defs[i].id == .CaptureText { " capture OCR" } else if defs[i].id == .CaptureScroll { " capture scroll long" } else if defs[i].id == .RecordScreen { " capture video film start stop" } else if defs[i].target is .Capture(_) { " capture" } else { "" }
+        let name = if defs[i].id == .RecordScreen && l.filming { "Stop Recording" } else { defs[i].name.clone() }
+        hays.push("$name Vein command$extra ${l.commands[i].alias}")
+        items.push(RootItem { kind: .Command, id: defs[i].key.clone(), title: move name, alias: l.commands[i].alias.clone(), uses: l.commands[i].uses, used: l.commands[i].used })
     }
     for a in l.apps {
         hays.push("${a.name} application${if a.packaged { " store packaged" } else { "" }} ${a.alias}")
@@ -369,6 +372,12 @@ pub fn Launcher.set_apps(mut l: Launcher, move apps: Vec<App>) {
 
 pub fn Launcher.set_command(mut l: Launcher, i: u64, move state: CommandState) {
     l.commands[i] = move state
+    l.index_root()
+    if l.nav.view == .Root { l.collect_root() }
+}
+
+pub fn Launcher.set_filming(mut l: Launcher, on: bool) {
+    l.filming = on
     l.index_root()
     if l.nav.view == .Root { l.collect_root() }
 }

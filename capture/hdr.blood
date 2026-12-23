@@ -15,6 +15,14 @@ pub shareable extern service Display {
     fn about(@ptr mut what: [u32]) -> i32 = "DisplayConfigGetDeviceInfo";
     fn library(@ptr name: [u16], zero: u64, flags: u32) -> u64 = "LoadLibraryExW";
     fn function(library: u64, @ptr name: [u8]) -> u64 = "GetProcAddress";
+    fn ticks(@ptr mut n: [i64]) -> i32 = "QueryPerformanceCounter";
+    fn ticks_per_second(@ptr mut n: [i64]) -> i32 = "QueryPerformanceFrequency";
+    fn timer(security: u64, name: u64, flags: u32, access: u32) -> u64 = "CreateWaitableTimerExW";
+    fn set_timer(h: u64, @ptr due: [i64], period: i32, f: u64, data: u64, wake: i32) -> i32 = "SetWaitableTimer";
+    fn pointer(@ptr mut info: [u64]) -> i32 = "GetCursorInfo";
+    fn pointer_shape(h: u64, @ptr mut info: [u64]) -> i32 = "GetIconInfo";
+    fn draw_pointer(d: u64, x: i32, y: i32, h: u64, w: i32, t: i32, step: u32, brush: u64, how: u32) -> i32 = "DrawIconEx";
+    fn see_through(h: u64, key: u32, strength: u32, how: u32) -> i32 = "SetLayeredWindowAttributes";
 }
 
 pub const HDR_ARGUMENT: str = "--copy-hdr-screens"

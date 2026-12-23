@@ -72,6 +72,8 @@ struct Runtime {
     closed: bool = false
     /// The capture that is open.
     overlay: Option<Overlay> = .None
+    /// The process that is recording the screen.
+    film: Helper = Helper {}
     measuring: bool = false
 }
 
@@ -561,9 +563,36 @@ fn Runtime.on_char(mut r: Runtime, w: u64) {
 /// Let the user choose a part of the screen, unless another capture is open.
 fn Runtime.start_capture(mut r: Runtime, kind: CaptureKind) needs { Win, Mem, Ocr, Display, Desk, Uia } {
     if r.overlay is .Some(_) { return }
+    if kind == .Record && r.film.process != 0u64 { r.stop_film(); return }
     r.overlay = open_overlay(kind, r.closed)
     r.closed = false
     if r.overlay is .None { r.l.say("Could not capture the screen: Windows does not let it be copied") }
+}
+
+/// Record a part of the screen until the user stops it.
+fn Runtime.start_film(mut r: Runtime, zone: Zone) needs { Win, Ocr, Uia } {
+    // Measuring leaves the videos of the user alone.
+    if r.film.film(zone, if r.measuring { r.images.clone() } else { "" }) { r.l.set_filming(true); r.l.say("Recording the screen…") } else { r.film.stop(); r.l.say("Could not record the screen: the recorder did not start") }
+}
+
+/// Ask for the end. The file is ready when the process ends.
+fn Runtime.stop_film(mut r: Runtime) needs { Ocr } {
+    let _ = send_all(r.film.input, [1u8])
+    r.l.say("Saving the recording…")
+}
+
+/// The process that recorded has ended.
+fn Runtime.end_film(mut r: Runtime) needs { Win, Mem, Ocr, Uia } {
+    let (path, trouble) = r.film.filmed()
+    r.film.stop()
+    r.l.set_filming(false)
+    r.dirty = true
+    let copied = path.len() > 0u64 && !r.measuring && write_file(r.control, path)
+    if trouble.len() > 0u64 {
+        // The launcher is hidden, and the user believes that it is still recording.
+        let _ = Win.beep(0x10u32)
+        r.l.status = if path.len() > 0u64 { "The recording ended early: $trouble" } else { "Could not record the screen: $trouble" }
+    } else { r.l.status = if copied { "Recorded and copied · ${file_name(path)}" } else { "Recorded · ${file_name(path)}" } }
 }
 
 /// A message for the capture. Returns whether there was one.
@@ -577,11 +606,12 @@ fn Runtime.on_overlay(mut r: Runtime, k: Lanes, m: [u64; 6]) -> bool needs { Win
     if move one is .Some(o) {
         let step = o.on_message(m[1].to_u32(), m[2], m[3].to_i64())
         if step == .Continue { r.overlay = .Some(move o) } else {
-            let scroll_zone = if o.kind == .Scroll && step == .Finish { (o.s.selection ?? NOWHERE).shared(o.shot.area) } else { NOWHERE }
+            let zone = if (o.kind == .Scroll || o.kind == .Record) && step == .Finish { (o.s.selection ?? NOWHERE).shared(o.shot.area) } else { NOWHERE }
+            let filming = o.kind == .Record
             let dib = o.close(step)
-            if !scroll_zone.is_empty() {
+            if !zone.is_empty() && filming { r.start_film(zone) } else if !zone.is_empty() {
                 r.l.say("Scrolling capture… press Esc to stop")
-                let _ = k.images.try_send(.Scroll(scroll_zone))
+                let _ = k.images.try_send(.Scroll(zone))
             } else if dib.len() > 0u64 { let _ = k.images.try_send(.Captured(move dib, o.kind == .Text)) }
             // A copy of every screen was just freed.
             give_back_memory()
@@ -640,10 +670,10 @@ fn Runtime.on_message(mut r: Runtime, k: Lanes, m: [u64; 6]) needs { std.sys.Fs,
     let _ = Win.dispatch(m)
 }
 
-fn Runtime.on_tray(mut r: Runtime, l: i64) needs { std.sys.Clock, Win, Mem, Uia } {
+fn Runtime.on_tray(mut r: Runtime, l: i64) needs { std.sys.Clock, Win, Mem, Ocr, Uia } {
     let what = (l & 65535i64).to_u32()
     if what == 0x202u32 || what == 0x203u32 { r.activate() }
-    if what == 0x205u32 || what == 0x7Bu32 { match tray_menu(r.control) { .Open => r.activate(), .Quit => r.quit = true, .None => {} } }
+    if what == 0x205u32 || what == 0x7Bu32 { match tray_menu(r.control, r.film.process != 0u64) { .Open => r.activate(), .StopFilm => r.stop_film(), .Quit => r.quit = true, .None => {} } }
 }
 
 fn Runtime.activate(mut r: Runtime) needs { std.sys.Clock, Win, Mem, Uia } {
@@ -842,6 +872,8 @@ pub fn run(hidden: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio,
             let t2 = fork { serve_files(k) }
             let t3 = fork { serve_texts(k) }
             r.live(k, activated)
+            // The end of its input stops it, and the file is finished.
+            r.film.stop()
             std.sync.Channel.close(k.images)
             std.sync.Channel.close(k.apps)
             std.sync.Channel.close(k.files)
@@ -865,7 +897,6 @@ pub fn run(hidden: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio,
 
 fn Runtime.live(mut r: Runtime, k: Lanes, activated: u64) needs { std.sys.Fs, std.sys.Clock, Sql, Win, Mem, Ocr, Display, Desk, Uia } {
     let m: [u64; 6] = [0u64; 6]
-    let handles: [u64; 1] = [activated]
     while !r.quit {
         while Win.next_message(mut m, 0u64, 0u32, 0u32, 1u32) != 0i32 { r.on_message(k, m) }
         r.hear(k)
@@ -873,8 +904,11 @@ fn Runtime.live(mut r: Runtime, k: Lanes, activated: u64) needs { std.sys.Fs, st
         if r.dirty && r.shown { r.paint() }
         // The caret stops after a while, as in the rest of Windows, so nothing runs.
         let blinking = r.shown && r.focused && r.blinks < 20u32
-        let why = Win.wait_input(1u32, handles, if blinking { r.blink_ms } else { 4294967295u32 }, 0x4FFu32, 4u32)
+        let handles: [u64; 2] = [activated, r.film.process]
+        let filming = r.film.process != 0u64
+        let why = Win.wait_input(if filming { 2u32 } else { 1u32 }, handles, if blinking { r.blink_ms } else { 4294967295u32 }, 0x4FFu32, 4u32)
         if why == 0u32 { r.activate() }
+        if why == 1u32 && filming { r.end_film() }
         if why == 258u32 { r.blinks += 1u32; r.v.caret_on = !r.v.caret_on; if r.blinks == 20u32 { r.v.caret_on = true }; r.v.toggle_caret(r.window) }
     }
 }

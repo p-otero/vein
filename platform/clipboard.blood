@@ -3,6 +3,7 @@ namespace vein
 
 const CF_DIB: u32 = 8u32
 const CF_TEXT: u32 = 13u32
+const CF_FILES: u32 = 15u32
 const MAX_BITMAP: u64 = 268435456u64
 /// Marks what this program writes, so it does not keep it again.
 const OWN_WRITE: str = "VeinOwnWrite"
@@ -99,6 +100,21 @@ pub fn write_text(owner: u64, text: str) -> bool needs { Win, Mem } {
 pub fn write_image(owner: u64, png: [u8], dib: [u8]) -> bool needs { Win, Mem } {
     if !start_writing(owner) { return false }
     let done = put_block(format("PNG"), png) && put_block(CF_DIB, dib)
+    let _ = Win.close_clipboard()
+    done
+}
+
+/// A file, as Explorer copies it.
+pub fn write_file(owner: u64, path: str) -> bool needs { Win, Mem } {
+    if !start_writing(owner) { return false }
+    // Where the list begins and that it is UTF-16. Another zero ends it.
+    let bytes: Vec<u8> = Vec.filled(20u64, 0u8)
+    bytes[0u64] = 20u8
+    bytes[16u64] = 1u8
+    for u in wide(path) { bytes.push((u & 255u16).to_u8()); bytes.push((u >> 8u16).to_u8()) }
+    bytes.push(0u8)
+    bytes.push(0u8)
+    let done = put_block(CF_FILES, bytes.view_of())
     let _ = Win.close_clipboard()
     done
 }

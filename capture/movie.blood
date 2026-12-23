@@ -1,0 +1,226 @@
+/// An MP4 file with H.264 pictures and AAC sound, written by Media Foundation.
+///
+/// The pictures never leave the graphics card: they go to the encoder as textures. Everything here
+/// is looked up when a recording starts, because some editions of Windows come without it.
+namespace vein
+
+/// Why a recording cannot go on, as a text to show.
+pub struct RecordError { text: str }
+
+pub const PICTURES_PER_SECOND: i64 = 60i64
+pub const SOUND_RATE: i64 = 48000i64
+/// Windows counts these things in ten-millionths of a second.
+pub const SECOND: i64 = 10000000i64
+/// The largest side that H.264 encoders take.
+const LARGEST_SIDE: u32 = 4096u32
+
+fn must(hr: i32, what: str) fails { RecordError } {
+    if hr >= 0i32 { return }
+    let n = (hr.to_i64() & 0xFFFFFFFFi64).to_u32()
+    fail RecordError { text: "$what failed (0x${hex4(n >> 16u32)}${hex4(n & 65535u32)})" }
+}
+
+pub struct Movie {
+    writer: u64 = 0u64
+    manager: u64 = 0u64
+    /// Hands out textures, and takes them back once they are encoded.
+    pool: u64 = 0u64
+    make_buffer: u64 = 0u64
+    make_sample: u64 = 0u64
+    pictures: u32 = 0u32
+    sound: u32 = 0u32
+    /// Bytes of a picture.
+    bytes: u32 = 0u32
+    /// Samples of sound written so far.
+    heard: i64 = 0i64
+}
+
+/// A texture to fill, inside what the encoder gets.
+@derive(Copy) pub struct Blank { sample: u64, texture: u64 }
+
+/// Media Foundation describes everything with values that have an identifier for a name.
+struct Traits { at: u64 }
+fn Traits.number(t: Traits, name: str, v: u32) needs { Mem, Com } { let _ = Com.trait_number(slot(t.at, 21u64), t.at, guid(name), v) }
+fn Traits.long(t: Traits, name: str, v: u64) needs { Mem, Com } { let _ = Com.trait_long(slot(t.at, 22u64), t.at, guid(name), v) }
+fn Traits.pair(t: Traits, name: str, a: u32, b: u32) needs { Mem, Com } { t.long(name, (a.to_u64() << 32u64) | b.to_u64()) }
+fn Traits.id(t: Traits, name: str, id: [u64; 2]) needs { Mem, Com } { let _ = Com.trait_id(slot(t.at, 24u64), t.at, guid(name), id) }
+fn Traits.object(t: Traits, name: str, o: u64) needs { Mem, Com } { let _ = Com.trait_long(slot(t.at, 27u64), t.at, guid(name), o) }
+
+/// The identifiers of the formats share their end and begin with a number or four letters.
+fn format_id(n: u32) -> [u64; 2] { [n.to_u64() | (0x10u64 << 48u64), 0x719B3800AA000080u64] }
+
+fn media_type(major: u32, kind: u32) -> Traits needs { Mem, Com, Display } {
+    let out: [u64; 1] = [0u64]
+    let _ = Com.make_one(system_function("mfplat.dll", "MFCreateMediaType"), mut out)
+    let t = Traits { at: out[0] }
+    t.id("48eba18e-f8c9-4687-bf11-0a74c9f96a8f", format_id(major))
+    t.id("f7e34c9a-42e8-4714-b74b-cb29d72c35e5", format_id(kind))
+    t
+}
+
+fn traits() -> Traits needs { Mem, Com, Display } {
+    let out: [u64; 1] = [0u64]
+    let _ = Com.make_bag(system_function("mfplat.dll", "MFCreateAttributes"), mut out, 8u32)
+    Traits { at: out[0] }
+}
+
+fn picture_type(kind: u32, w: u32, h: u32) -> Traits needs { Mem, Com, Display } {
+    let t = media_type(0x73646976u32, kind)
+    t.pair("1652c33d-d6b2-4012-b834-72030849a37d", w, h)
+    t.pair("c459a2e8-3d2c-4e44-b132-fee5156c7bb0", PICTURES_PER_SECOND.to_u32(), 1u32)
+    t.pair("c6376a1e-8d0a-4027-be45-6d9a0ad39bb6", 1u32, 1u32)
+    // Whole pictures, not every other line.
+    t.number("e2724bb8-e676-4806-b4b2-a8d6efb44ccd", 2u32)
+    t
+}
+
+fn sound_type(kind: u32, bytes_per_second: u32) -> Traits needs { Mem, Com, Display } {
+    let t = media_type(0x73647561u32, kind)
+    t.number("37e48bf5-645e-4c5b-89de-ada9e29b696a", 2u32)
+    t.number("5faeeae7-0290-4c31-9e8a-c534f68d9dba", SOUND_RATE.to_u32())
+    t.number("f2deb57f-40fa-4764-aa33-ed4f2d1ff669", 16u32)
+    t.number("1aab75c8-cfef-451c-ab95-ac034b8e1731", bytes_per_second)
+    t
+}
+
+/// The size of the movie for a zone of `w` by `h`: the same, unless no encoder takes it.
+pub fn movie_size(w: u32, h: u32) -> (u32, u32) {
+    let most = std.num.max(w, h)
+    if most <= LARGEST_SIDE { return (w, h) }
+    ((w.to_u64() * LARGEST_SIDE.to_u64() / most.to_u64()).to_u32() & 0xFFFFFFFEu32, (h.to_u64() * LARGEST_SIDE.to_u64() / most.to_u64()).to_u32() & 0xFFFFFFFEu32)
+}
+
+/// Enough for sharp letters: 12 Mbit/s for 2560 × 1440. A still screen needs far less.
+pub fn movie_bits(w: u32, h: u32) -> u32 { std.num.clamp(w.to_u64() * h.to_u64() * PICTURES_PER_SECOND.to_u64() * 11u64 / 200u64, 3000000u64, 24000000u64).to_u32() }
+
+/// Start a file at `path` with pictures of `w` by `h` pixels, both even, made by `device`.
+pub fn open_movie(path: str, device: u64, w: u32, h: u32) -> Movie needs { Win, Mem, Com, Display } fails { RecordError } {
+    let start = system_function("mfplat.dll", "MFStartup")
+    let make_writer = system_function("mfreadwrite.dll", "MFCreateSinkWriterFromURL")
+    if start == 0u64 || make_writer == 0u64 { fail RecordError { text: "this Windows has no Media Feature Pack" } }
+    must(Com.set(start, 0x20070u64, 1u32), "Media Foundation")?
+    let m = Movie { make_buffer: system_function("mfplat.dll", "MFCreateMemoryBuffer"), make_sample: system_function("mfplat.dll", "MFCreateSample"), bytes: w * h * 4u32 }
+    let out: [u64; 1] = [0u64]
+    let token: [u32; 1] = [0u32]
+    must(Com.make_manager(system_function("mfplat.dll", "MFCreateDXGIDeviceManager"), mut token, mut out), "the graphics device manager")?
+    m.manager = out[0]
+    must(Com.lend(slot(m.manager, 7u64), m.manager, device, token[0]), "sharing the graphics device")?
+    let how = traits()
+    how.number("a634a91c-822b-41b9-a494-4de4643612b0", 1u32)
+    // Waiting for the encoder would lose sound. The pool already limits how much is on its way.
+    how.number("08b845d8-2b74-4afe-9d53-be16d2d5ae4f", 1u32)
+    how.object("ec822da2-e1e9-4b29-a0d8-563c719f5269", m.manager)
+    must(Com.make_writer(make_writer, wide(path).view_of(), 0u64, how.at, mut out), "creating the file")?
+    m.writer = out[0]
+    release(how.at)
+    m.add_pictures(w, h)?
+    m.add_sound()?
+    must(Com.plain(slot(m.writer, 5u64), m.writer), "starting the video")?
+    m
+}
+
+fn Movie.add(m: Movie, kept: Traits, given: Traits, how: u64, what: str) -> u32 needs { Mem, Com } fails { RecordError } {
+    let n: [u32; 1] = [0u32]
+    must(Com.describe_with(slot(m.writer, 3u64), m.writer, kept.at, mut n), what)?
+    must(Com.input(slot(m.writer, 4u64), m.writer, n[0], given.at, how), what)?
+    release(kept.at)
+    release(given.at)
+    n[0]
+}
+
+fn Movie.add_pictures(mut m: Movie, w: u32, h: u32) needs { Win, Mem, Com, Display } fails { RecordError } {
+    let (wide_out, high_out) = movie_size(w, h)
+    let kept = picture_type(0x34363248u32, wide_out, high_out)
+    kept.number("20332624-fb0d-4d9e-bd0d-cbf6786c102e", movie_bits(wide_out, high_out))
+    // High profile, and the colours of HD video.
+    kept.number("ad76a80b-2d5c-4e0b-b375-64e520137036", 100u32)
+    kept.number("dbfbe4d7-0740-4ee0-8192-850ab0e21935", 2u32)
+    kept.number("5fb0fce9-be5c-4935-a811-ec838f8eed93", 5u32)
+    kept.number("3e23d450-2c75-4d25-a00e-b91670d12327", 1u32)
+    kept.number("c21b8ee5-b956-4071-8daf-325edf5cab11", 2u32)
+    let given = picture_type(21u32, w, h)
+    let out: [u64; 1] = [0u64]
+    must(Com.made(system_function("mfplat.dll", "MFCreateVideoSampleAllocatorEx"), guid("545b3a48-3283-4f62-866f-a62d8f598f9f"), mut out), "the pictures")?
+    m.pool = out[0]
+    must(Com.seek(slot(m.pool, 3u64), m.pool, m.manager), "the pictures")?
+    let how = traits()
+    // The converter reads them and draws on them.
+    how.number("eacf97ad-065c-4408-bee3-fdcbfd128be2", 0x28u32)
+    must(Com.fill_pool(slot(m.pool, 7u64), m.pool, 4u32, 12u32, how.at, given.at), "the pictures")?
+    release(how.at)
+    let encoding = traits()
+    // Few bits while nothing moves, and a place to jump to every two seconds.
+    encoding.number("1c0608e9-370c-4710-8a58-cb6181c42423", 1u32)
+    encoding.number("95f31b26-95a4-41aa-9303-246a7fc6eef1", PICTURES_PER_SECOND.to_u32() * 2u32)
+    m.pictures = m.add(kept, given, encoding.at, "the video encoder")?
+    release(encoding.at)
+}
+
+fn Movie.add_sound(mut m: Movie) needs { Win, Mem, Com, Display } fails { RecordError } {
+    let given = sound_type(1u32, SOUND_RATE.to_u32() * 4u32)
+    given.number("322de230-9eeb-43bd-ab7a-ff412251541d", 4u32)
+    m.sound = m.add(sound_type(0x1610u32, 24000u32), given, 0u64, "the sound encoder")?
+}
+
+/// A texture for the next picture, or nothing while all of them are being encoded.
+pub fn Movie.blank(m: Movie) -> Option<Blank> needs { Mem, Com } {
+    let sample: [u64; 1] = [0u64]
+    if Com.get(slot(m.pool, 6u64), m.pool, mut sample) < 0i32 { return .None }
+    let buffer: [u64; 1] = [0u64]
+    let _ = Com.get_kind(slot(sample[0], 40u64), sample[0], 0u32, mut buffer)
+    let shared = as_interface(buffer[0], guid("e7174cfa-1c9e-48b1-8866-626226bfc258"))
+    let texture: [u64; 1] = [0u64]
+    if shared != 0u64 { let _ = Com.query(slot(shared, 3u64), shared, guid("6f15aaf2-d208-4e89-9ab4-489535d34f9c"), mut texture) }
+    // The pool says that its pictures are empty, whatever is drawn on them.
+    if buffer[0] != 0u64 { let _ = Com.set(slot(buffer[0], 6u64), buffer[0], m.bytes) }
+    release(shared)
+    release(buffer[0])
+    if texture[0] == 0u64 { release(sample[0]); return .None }
+    .Some(Blank { sample: sample[0], texture: texture[0] })
+}
+
+fn Movie.write(m: Movie, stream: u32, sample: u64, at: i64, lasts: i64, what: str) needs { Mem, Com } fails { RecordError } {
+    let _ = Com.seek(slot(sample, 36u64), sample, at.to_u64())
+    let _ = Com.seek(slot(sample, 38u64), sample, lasts.to_u64())
+    let hr = Com.lend_to(slot(m.writer, 6u64), m.writer, stream, sample)
+    release(sample)
+    must(hr, what)?
+}
+
+/// Write picture number `n`, and let go of its texture.
+pub fn Movie.picture(m: Movie, b: Blank, n: i64) needs { Mem, Com } fails { RecordError } {
+    release(b.texture)
+    let at = n * SECOND / PICTURES_PER_SECOND
+    m.write(m.pictures, b.sample, at, (n + 1i64) * SECOND / PICTURES_PER_SECOND - at, "writing the video")?
+}
+
+/// Write the sound that follows, `n` samples from the memory at `from`, or silence without it.
+pub fn Movie.hear(mut m: Movie, from: u64, n: i64) needs { Mem, Com } fails { RecordError } {
+    if n <= 0i64 { return }
+    let bytes = n.to_u64() * 4u64
+    let buffer: [u64; 1] = [0u64]
+    must(Com.make_buffer(m.make_buffer, bytes.to_u32(), mut buffer), "the sound")?
+    let to: [u64; 1] = [0u64]
+    must(Com.lock(slot(buffer[0], 3u64), buffer[0], mut to, 0u64, 0u64), "the sound")?
+    if from == 0u64 { let none: Vec<u8> = Vec.filled(bytes, 0u8); let _ = Mem.write(to[0], none.view_of(), bytes) } else { let _ = Mem.move_bytes(to[0], from, bytes) }
+    let _ = Com.plain(slot(buffer[0], 4u64), buffer[0])
+    let _ = Com.set(slot(buffer[0], 6u64), buffer[0], bytes.to_u32())
+    let sample: [u64; 1] = [0u64]
+    must(Com.make_one(m.make_sample, mut sample), "the sound")?
+    let _ = Com.seek(slot(sample[0], 42u64), sample[0], buffer[0])
+    release(buffer[0])
+    let at = m.heard * SECOND / SOUND_RATE
+    m.heard += n
+    m.write(m.sound, sample[0], at, m.heard * SECOND / SOUND_RATE - at, "writing the sound")?
+}
+
+/// Until this is done, nothing can play the file.
+pub fn Movie.finish(m: Movie) needs { Mem, Com } fails { RecordError } { must(Com.plain(slot(m.writer, 11u64), m.writer), "finishing the video")? }
+
+test "movie: sizes stay within what encoders take, and formats are named as Windows does" {
+    assert movie_size(2560u32, 1440u32) == (2560u32, 1440u32) && movie_size(5120u32, 1440u32) == (4096u32, 1152u32)
+    assert movie_bits(2560u32, 1440u32) == 12165120u32 && movie_bits(200u32, 200u32) == 3000000u32 && movie_bits(3840u32, 2160u32) == 24000000u32
+    let f = format_id(0x34363248u32)
+    let g = guid("34363248-0000-0010-8000-00aa00389b71")
+    assert f[0] == g[0] && f[1] == g[1]
+}

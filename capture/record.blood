@@ -1,0 +1,384 @@
+/// Records a part of the screen, with the pointer and what the PC plays, in a process of its own.
+///
+/// The graphics driver and the encoder need far more memory than the launcher, so they live in
+/// another process that ends with the recording. The launcher sends the zone and the folder, and
+/// later one more byte to stop; closing the pipe stops it too, so a recording survives the
+/// launcher. The answer is a byte, zero when there is a file, and its path or what went wrong.
+namespace vein
+
+pub const RECORD_ARGUMENT: str = "--record-screen"
+/// Some encoders take nothing smaller.
+const SMALLEST_SIDE: i32 = 160i32
+/// The largest pointer that Windows draws.
+const POINTER_SIDE: i32 = 256i32
+/// Click-through, never active, above everything and out of the task bar.
+const FLOATING: u32 = 0x080000A8u32
+const HAND: u64 = 32649u64
+
+/// Now, in the units and from the origin that Windows gives for the sound.
+fn ticks_now() -> i64 needs { Display } {
+    let n: [i64; 1] = [0i64]
+    let each: [i64; 1] = [SECOND]
+    let _ = Display.ticks(mut n)
+    let _ = Display.ticks_per_second(mut each)
+    n[0] / each[0] * SECOND + n[0] % each[0] * SECOND / each[0]
+}
+
+/// What to record for the zone the user chose: on one screen, with even sides, and not too small.
+pub fn recorded_zone(z: Zone, screen: Zone) -> Zone {
+    let w = std.num.min(std.num.max(z.shared(screen).width(), SMALLEST_SIDE), screen.width()) / 2i32 * 2i32
+    let h = std.num.min(std.num.max(z.shared(screen).height(), SMALLEST_SIDE), screen.height()) / 2i32 * 2i32
+    sized(std.num.clamp(z.left, screen.left, screen.right - w), std.num.clamp(z.top, screen.top, screen.bottom - h), w, h)
+}
+
+/// `0:05`, `12:34` or `1:02:03`.
+pub fn duration_text(seconds: i64) -> str {
+    let end = two(seconds % 60i64)
+    let minutes = seconds / 60i64
+    if minutes < 60i64 { "$minutes:$end" } else { "${minutes / 60i64}:${two(minutes % 60i64)}:$end" }
+}
+
+// ---- The screen ----
+
+/// Copies of one screen, on the graphics card that shows it.
+struct Feed {
+    output: u64 = 0u64
+    device: u64 = 0u64
+    context: u64 = 0u64
+    copies: u64 = 0u64
+    /// The zone as it was the last time it changed, without the pointer.
+    still: u64 = 0u64
+    /// A small texture on which Windows can draw the pointer.
+    patch: u64 = 0u64
+    screen: Zone = NOWHERE
+    zone: Zone = NOWHERE
+    /// Whether `still` has something.
+    ready: bool = false
+    /// Whether the screen has another size now.
+    changed: bool = false
+    pointer: u64 = 0u64
+    hot: Spot = Spot { x: 0i32, y: 0i32 }
+}
+
+fn open_feed(wanted: Zone) -> Feed needs { Win, Mem, Com, Display } fails { RecordError } {
+    let f = Feed {}
+    let factory: [u64; 1] = [0u64]
+    let make = system_function("dxgi.dll", "CreateDXGIFactory1")
+    if make == 0u64 { fail RecordError { text: "Direct3D is missing" } }
+    must(Com.made(make, guid("770aae78-f26f-4dba-a829-253c83d1b387"), mut factory), "Direct3D")?
+    let best: u64 = 0u64
+    let most: i64 = 0i64
+    let turned = false
+    for a in 0u32..64u32 {
+        let adapter: [u64; 1] = [0u64]
+        if Com.get_kind(slot(factory[0], 12u64), factory[0], a, mut adapter) < 0i32 { break }
+        for o in 0u32..64u32 {
+            let output: [u64; 1] = [0u64]
+            if Com.get_kind(slot(adapter[0], 7u64), adapter[0], o, mut output) < 0i32 { break }
+            let about: [u32; 24] = [0u32; 24]
+            let _ = Com.describe(slot(output[0], 7u64), output[0], mut about)
+            let area = Zone { left: signed_of(about[16]), top: signed_of(about[17]), right: signed_of(about[18]), bottom: signed_of(about[19]) }
+            let part = area.shared(wanted)
+            let shown = if part.is_empty() { 0i64 } else { part.width().to_i64() * part.height().to_i64() }
+            if shown > most {
+                most = shown
+                release(best)
+                release(f.output)
+                best = as_interface(adapter[0], guid("29038f61-3839-4626-91fd-086879011a05"))
+                f.output = as_interface(output[0], guid("00cddea8-939b-4b83-a340-a685226666cc"))
+                f.screen = area
+                turned = about[21] > 1u32
+            }
+            release(output[0])
+        }
+        release(adapter[0])
+    }
+    release(factory[0])
+    if best == 0u64 || f.output == 0u64 { fail RecordError { text: "no screen shows that area" } }
+    if turned { fail RecordError { text: "rotated screens are not supported yet" } }
+    f.zone = recorded_zone(wanted, f.screen)
+    let device: [u64; 1] = [0u64]
+    let context: [u64; 1] = [0u64]
+    // With support for Windows drawing on textures, and for video.
+    must(Com.device(system_function("d3d11.dll", "D3D11CreateDevice"), best, 0u32, 0u64, 0x820u32, 0u64, 0u32, 7u32, mut device, 0u64, mut context), "Direct3D")?
+    release(best)
+    f.device = device[0]
+    f.context = context[0]
+    // The encoder uses it from threads of its own.
+    let threads = as_interface(f.device, guid("9b7e4e00-342c-4106-a19f-4f2704f689f0"))
+    if threads != 0u64 { let _ = Com.set(slot(threads, 5u64), threads, 1u32); release(threads) }
+    f.still = f.texture(f.zone.width(), f.zone.height(), 0u32)?
+    f.patch = f.texture(POINTER_SIDE, POINTER_SIDE, 0x200u32)?
+    f
+}
+
+fn Feed.texture(f: Feed, w: i32, h: i32, kind: u32) -> u64 needs { Mem, Com } fails { RecordError } {
+    let about: [u32; 11] = [w.to_u32(), h.to_u32(), 1u32, 1u32, 87u32, 1u32, 0u32, 0u32, 0x20u32, 0u32, kind]
+    let out: [u64; 1] = [0u64]
+    must(Com.texture(slot(f.device, 5u64), f.device, about, 0u64, mut out), "a texture")?
+    out[0]
+}
+
+/// Copy the part `z` of a texture, counted from its corner, to `x` and `y` of another.
+fn Feed.put(f: Feed, to: u64, x: i32, y: i32, from: u64, z: Zone) needs { Mem, Com } {
+    let part: [u32; 6] = [z.left.to_u32(), z.top.to_u32(), 0u32, z.right.to_u32(), z.bottom.to_u32(), 1u32]
+    let _ = Com.copy_part(slot(f.context, 46u64), f.context, to, 0u32, x.to_u32(), y.to_u32(), 0u32, from, 0u32, part)
+}
+
+/// Bring `still` up to date. Windows takes the copies away when the screen changes mode, and
+/// while it asks for an administrator; meanwhile the last picture stays.
+fn Feed.look(mut f: Feed) needs { Mem, Com } {
+    if f.copies == 0u64 {
+        let out: [u64; 1] = [0u64]
+        if Com.give(slot(f.output, 22u64), f.output, f.device, mut out) < 0i32 { return }
+        f.copies = out[0]
+        let about: [u32; 24] = [0u32; 24]
+        let _ = Com.describe(slot(f.copies, 7u64), f.copies, mut about)
+        if about[0] != f.screen.width().to_u32() || about[1] != f.screen.height().to_u32() { f.changed = true; return }
+    }
+    let about: [u64; 6] = [0u64; 6]
+    let image: [u64; 1] = [0u64]
+    let hr = Com.frame(slot(f.copies, 8u64), f.copies, 0u32, mut about, mut image)
+    // Nothing has changed.
+    if hr == -2005270489i32 { return }
+    if hr < 0i32 { release(f.copies); f.copies = 0u64; return }
+    if about[0] != 0u64 {
+        let texture = as_interface(image[0], guid("6f15aaf2-d208-4e89-9ab4-489535d34f9c"))
+        if texture != 0u64 {
+            let z = f.zone
+            f.put(f.still, 0i32, 0i32, texture, sized(z.left - f.screen.left, z.top - f.screen.top, z.width(), z.height()))
+            f.ready = true
+            release(texture)
+        }
+    }
+    release(image[0])
+    let _ = Com.plain(slot(f.copies, 14u64), f.copies)
+}
+
+/// The zone as it is now, with the pointer, on a texture of the encoder.
+fn Feed.paint(mut f: Feed, to: u64) needs { Win, Mem, Com, Display } {
+    let _ = Com.copy_all(slot(f.context, 47u64), f.context, to, f.still)
+    let info: [u64; 3] = [24u64, 0u64, 0u64]
+    if Display.pointer(mut info) == 0i32 || ((info[0] >> 32u64) & 1u64) == 0u64 || info[1] == 0u64 { return }
+    if info[1] != f.pointer { f.pointer = info[1]; f.hot = hot_spot(info[1]) }
+    let at = Spot { x: signed_of((info[2] & 0xFFFFFFFFu64).to_u32()) - f.hot.x - f.zone.left, y: signed_of((info[2] >> 32u64).to_u32()) - f.hot.y - f.zone.top }
+    let z = sized(at.x, at.y, POINTER_SIDE, POINTER_SIDE).shared(sized(0i32, 0i32, f.zone.width(), f.zone.height()))
+    if z.is_empty() { return }
+    let surface = as_interface(f.patch, guid("4ae63092-6327-4c1b-80ae-bfe12ea32b86"))
+    if surface == 0u64 { return }
+    f.put(f.patch, 0i32, 0i32, f.still, z)
+    let d: [u64; 1] = [0u64]
+    if Com.get_kind(slot(surface, 11u64), surface, 0u32, mut d) >= 0i32 {
+        let _ = Display.draw_pointer(d[0], at.x - z.left, at.y - z.top, f.pointer, 0i32, 0i32, 0u32, 0u64, 3u32)
+        let _ = Com.seek(slot(surface, 12u64), surface, 0u64)
+        f.put(to, z.left, z.top, f.patch, sized(0i32, 0i32, z.width(), z.height()))
+    }
+    release(surface)
+}
+
+/// The point of a pointer that touches things, from its corner.
+fn hot_spot(pointer: u64) -> Spot needs { Win, Display } {
+    let about: [u64; 4] = [0u64; 4]
+    if Display.pointer_shape(pointer, mut about) == 0i32 { return Spot { x: 0i32, y: 0i32 } }
+    if about[2] != 0u64 { let _ = Win.delete_object(about[2]) }
+    if about[3] != 0u64 { let _ = Win.delete_object(about[3]) }
+    Spot { x: (about[0] >> 32u64).to_i32(), y: (about[1] & 0xFFFFFFFFu64).to_i32() }
+}
+
+// ---- What tells the user that it is recording ----
+
+/// The red border and the clock. Windows leaves them out of any copy of the screen.
+struct Signs { bars: Vec<(u64, Zone)>, clock: u64, area: Zone, text: str = "", unit: i32 }
+
+fn sign_window(z: Zone, extra: u32) -> u64 needs { Win, Display, Desk } {
+    let h = Win.create(FLOATING | extra, wide(CLASS_NAME).view_of(), wide("Vein recording").view_of(), 0x80000000u32, z.left, z.top, z.width(), z.height(), 0u64, 0u64, Win.module(0u64), 0u64)
+    if extra != 0u32 { let _ = Display.see_through(h, 0u32, 255u32, 2u32) }
+    // Better without it than inside the video.
+    if Desk.affinity(h, 0x11u32) == 0i32 { let _ = Desk.destroy(h); return 0u64 }
+    let _ = Win.show(h, 4i32)
+    h
+}
+
+/// Where the clock goes: under the zone, else over it, else in its bottom right corner.
+fn clock_area(zone: Zone, screen: Zone, w: i32, h: i32, gap: i32) -> Zone {
+    let left = std.num.clamp(zone.left + (zone.width() - w) / 2i32, screen.left, screen.right - w)
+    if zone.bottom + gap + h <= screen.bottom { return sized(left, zone.bottom + gap, w, h) }
+    if zone.top - gap - h >= screen.top { return sized(left, zone.top - gap - h, w, h) }
+    // A whole screen has the task bar there.
+    sized(zone.right - w - gap * 2i32, zone.bottom - h - gap * 6i32, w, h)
+}
+
+fn open_signs(zone: Zone, screen: Zone) -> Signs needs { Win, Mem, Display, Desk } {
+    let percent: i32 = 100i32
+    for one in screens_now() { if one.area == screen { percent = one.percent } }
+    let m = Screen { area: screen, percent }
+    let s = Signs { bars: [], clock: 0u64, area: clock_area(zone, screen, m.scaled(128i32), m.scaled(32i32), m.scaled(8i32)), unit: m.scaled(8i32) }
+    let thick = std.num.max(m.scaled(2i32), 2i32)
+    for side in zone.grown(thick).shared(screen).sides(thick) { let h = sign_window(side, 0x80000u32 | 0x20u32); if h != 0u64 { s.bars.push((h, side)) } }
+    s.clock = sign_window(s.area, 0u32)
+    let _ = Win.dwm_set(s.clock, 33u32, [2i32], 4u32)
+    s
+}
+
+fn show_sheet(h: u64, c: Sheet) needs { Win } {
+    let w = c.area.width()
+    let t = c.area.height()
+    let d = Win.screen_dc(h)
+    let _ = Win.put_pixels(d, 0i32, 0i32, w.to_u32(), t.to_u32(), 0i32, 0i32, 0u32, t.to_u32(), c.px.view_of(), image_header(w, t), 0u32)
+    let _ = Win.release_dc(h, d)
+}
+
+fn blank_sheet(z: Zone, c: u32) -> Sheet { Sheet { area: z, clip: z, px: Vec.filled(z.width().to_u64() * z.height().to_u64(), c) } }
+
+fn Signs.draw_clock(s: Signs) needs { Win } {
+    if s.clock == 0u64 { return }
+    let z = s.area
+    let c = blank_sheet(z, 0x171717u32)
+    let dot = s.unit
+    c.box(sized(z.left + s.unit * 3i32 / 2i32, z.top + (z.height() - dot) / 2i32, dot, dot), dot / 2i32, INK)
+    let m = letters(s.text, s.unit * 13i32 / 8i32)
+    let h = m.strength.len().to_i32() / std.num.max(m.width, 1i32)
+    c.letters(m, Spot { x: z.left + s.unit * 13i32 / 4i32, y: z.top + (z.height() - h) / 2i32 }, 0xFAFAFAu32)
+    show_sheet(s.clock, c)
+}
+
+fn Signs.say(mut s: Signs, text: str) needs { Win } { if text != s.text { s.text = text.clone(); s.draw_clock() } }
+
+/// Attend to the windows. Returns whether the user or Windows asks for the end.
+fn Signs.attend(s: Signs) -> bool needs { Win } {
+    let m: [u64; 6] = [0u64; 6]
+    let done = false
+    while Win.next_message(mut m, 0u64, 0u32, 0u32, 1u32) != 0i32 {
+        let what = m[1].to_u32()
+        if what == RELAYED + 0x0Fu32 {
+            if m[0] == s.clock { s.draw_clock() }
+            for b in s.bars { if b.0 == m[0] { show_sheet(b.0, blank_sheet(b.1, INK)) } }
+        } else if what == RELAYED + 0x10u32 || (what == RELAYED + 0x16u32 && m[2] != 0u64) { done = true }
+        else if m[0] == s.clock && what == 0x202u32 { done = true }
+        else { if m[0] == s.clock && what == 0x200u32 { let _ = Win.set_cursor(Win.cursor(0u64, HAND)) }; let _ = Win.dispatch(m) }
+    }
+    done
+}
+
+// ---- The process that records ----
+
+/// Whether the launcher asks to stop, or is gone.
+fn asked_to_stop(input: u64) -> bool needs { Desk } {
+    let n: [u32; 1] = [0u32]
+    Desk.waiting(input, 0u64, 0u32, 0u64, mut n, 0u64) == 0i32 || n[0] > 0u32
+}
+
+/// Record until something asks to stop. Returns why it ended before that, if it did.
+fn film_screen(wanted: Zone, path: str, input: u64) -> str needs { Win, Mem, Com, Ole, Display, Desk } fails { RecordError } {
+    let feed = open_feed(wanted)?
+    let movie = open_movie(path, feed.device, feed.zone.width().to_u32(), feed.zone.height().to_u32())?
+    register_window()
+    let _ = lend_font()
+    let signs = open_signs(feed.zone, feed.screen)
+    let sound = Listener {}
+    // The video begins with the first picture.
+    let waited: u32 = 0u32
+    loop { feed.look(); if feed.ready || waited >= 2000u32 { break }; let _ = signs.attend(); Win.pause(5u32); waited += 5u32 }
+    if !feed.ready { fail RecordError { text: "Windows does not let it be copied" } }
+    let timer: [u64; 1] = [Display.timer(0u64, 0u64, 2u32, 0x1F0003u32)]
+    let start = ticks_now()
+    let last: i64 = -1i64
+    let trouble = ""
+    loop {
+        let now = ticks_now()
+        let n = (now - start) * PICTURES_PER_SECOND / SECOND
+        if n > last {
+            last = n
+            try {
+                feed.look()
+                if movie.blank() is .Some(b) { feed.paint(b.texture); movie.picture(b, n)? }
+                sound.pump(mut movie, start, now)?
+            } catch { e => { trouble = e.text.clone(); break } }
+            signs.say("${duration_text((now - start) / SECOND)}  ·  Stop")
+        }
+        if feed.changed { trouble = "the screen changed its size"; break }
+        if signs.attend() || asked_to_stop(input) { break }
+        // The timers of the messages are not precise enough for 60 pictures per second.
+        let left = start + (last + 1i64) * SECOND / PICTURES_PER_SECOND + 1i64 - ticks_now()
+        if left > 0i64 {
+            let _ = Display.set_timer(timer[0], [0i64 - left], 0i32, 0u64, 0u64, 0i32)
+            let _ = Win.wait_input(1u32, timer, 100u32, 0x4FFu32, 4u32)
+        }
+    }
+    signs.say("Saving…")
+    if trouble.len() == 0u64 { try { sound.finish(mut movie, start, start + (last + 1i64) * SECOND / PICTURES_PER_SECOND)? } catch { e => trouble = e.text.clone() } }
+    movie.finish()?
+    trouble
+}
+
+/// `Videos\Vein`, wherever the user keeps the videos.
+fn recordings_folder() -> str needs { Mem, Ole } {
+    let out: [u64; 1] = [0u64]
+    if Ole.known_path(guid("18989b1d-99b5-455b-841c-ab7c74e4ddfc"), 0u32, 0u64, mut out) < 0i32 { return "" }
+    "${taken(out[0])}\\Vein"
+}
+
+/// The other side: read what is wanted, record it and say how it went.
+pub fn record_screen() -> u8 needs { std.sys.Fs, std.sys.Clock, Win, Mem, Com, Ole, Ocr, Display, Desk, Uia } {
+    let _ = Win.dpi_aware(-4i64)
+    let _ = Win.com_start(0u64, 0u32)
+    let input = Ocr.standard(-10i32)
+    let output = Ocr.standard(-11i32)
+    let .Some(asked) = receive_exactly(input, 16u64) else { return 1u8 }
+    let .Some(place) = receive_message(input) else { return 1u8 }
+    let folder = std.text.from_utf8_lossy(place.view_of())
+    if folder.len() == 0u64 { folder = recordings_folder() }
+    let path = "$folder\\Vein ${moment().file_stamp()}.mp4"
+    let result: u8 = 0u8
+    let text = path.clone()
+    try { std.sys.Fs.make_dir_all(folder)? } catch { _ => { result = 1u8; text = "the folder $folder cannot be used" } }
+    if result == 0u8 {
+        try {
+            let trouble = film_screen(sized(number_at(asked, 0u64), number_at(asked, 4u64), number_at(asked, 8u64), number_at(asked, 12u64)), path, input)?
+            if trouble.len() > 0u64 { result = 2u8; text = "$path\n$trouble" }
+        } catch { e => { result = 1u8; text = e.text.clone(); try { std.sys.Fs.remove(path)? } catch { _ => {} } } }
+    }
+    let _ = send_all(output, [result])
+    let _ = send_message(output, text)
+    0u8
+}
+
+// ---- The launcher's side ----
+
+/// Start recording. `folder` is empty for the usual one.
+pub fn Helper.film(mut p: Helper, zone: Zone, folder: str) -> bool needs { Win, Ocr } {
+    if !p.start(RECORD_ARGUMENT) { return false }
+    let ask: Vec<u8> = []
+    for v in [zone.left, zone.top, zone.width(), zone.height()] { push_number(mut ask, v) }
+    send_all(p.input, ask.view_of()) && send_message(p.input, folder)
+}
+
+/// How a recording that has ended went: a file, maybe with why it is shorter, or only an error.
+pub fn Helper.filmed(p: Helper) -> (str, str) needs { Win, Ocr } {
+    let .Some(kind) = receive_exactly(p.output, 1u64) else { return ("", "the recorder stopped") }
+    let .Some(found) = receive_message(p.output) else { return ("", "the recorder stopped") }
+    let text = std.text.from_utf8_lossy(found.view_of())
+    if kind[0u64] == 0u8 { return (text, "") }
+    if kind[0u64] == 1u8 { return ("", text) }
+    let at: u64 = 0u64
+    while at < text.len() && text.byte(at) != 10u8 { at += 1u64 }
+    (cut(text, 0u64, at), cut(text, std.num.min(at + 1u64, text.len()), text.len()))
+}
+
+test "record: the zone fits one screen, and its sides are even" {
+    let screen = sized(-1920i32, 0i32, 1920i32, 1080i32)
+    assert recorded_zone(sized(-1900i32, 10i32, 301i32, 203i32), screen) == sized(-1900i32, 10i32, 300i32, 202i32)
+    // What another screen shows is left out, and small zones grow.
+    assert recorded_zone(sized(-100i32, 1060i32, 400i32, 400i32), screen) == sized(-160i32, 920i32, 160i32, 160i32)
+    assert recorded_zone(screen, screen) == screen
+}
+
+test "record: the clock stays on the screen and out of the zone when it can" {
+    let screen = sized(0i32, 0i32, 1920i32, 1080i32)
+    let zone = sized(100i32, 100i32, 400i32, 300i32)
+    assert clock_area(zone, screen, 128i32, 32i32, 8i32) == sized(236i32, 408i32, 128i32, 32i32)
+    assert clock_area(sized(0i32, 500i32, 100i32, 580i32), screen, 128i32, 32i32, 8i32) == sized(0i32, 460i32, 128i32, 32i32)
+    let whole = clock_area(screen, screen, 128i32, 32i32, 8i32)
+    assert whole.shared(screen) == whole
+    assert duration_text(5i64) == "0:05" && duration_text(754i64) == "12:34" && duration_text(3723i64) == "1:02:03"
+}
