@@ -139,7 +139,7 @@ fn lend_font() -> u64 needs { Desk } {
 }
 
 /// Open a capture. `closing` is a window that has just closed and must not appear in it.
-pub fn open_overlay(kind: CaptureKind, closing: bool) -> Option<Overlay> needs { Win, Mem, Ocr, Display, Desk } {
+pub fn open_overlay(kind: CaptureKind, closing: bool, sends: bool) -> Option<Overlay> needs { Win, Mem, Ocr, Display, Desk } {
     // The window is gone from the screen once Windows has composed it again.
     if closing { let _ = Desk.compose(); let _ = Desk.compose() }
     let hdr = Helper {}
@@ -149,7 +149,7 @@ pub fn open_overlay(kind: CaptureKind, closing: bool) -> Option<Overlay> needs {
     let screens = screens_now()
     let windows = windows_now(screens, shot.area)
     let o = Overlay {
-        kind, s: Session { screens: move screens, windows: move windows, annotate: kind == .Annotate }, shot: move shot
+        kind, s: Session { screens: move screens, windows: move windows, annotate: kind == .Annotate, sends }, shot: move shot
         font: lend_font(), hdr: move hdr, ready: !has_hdr, previous: Win.foreground()
     }
     let z = o.shot.area
@@ -219,9 +219,10 @@ fn Overlay.hdr_copied(o: Overlay) -> bool needs { Desk } {
 /// Close the capture. Returns the picture as a `CF_DIB` block, empty when it was cancelled.
 pub fn Overlay.close(mut o: Overlay, step: Step) -> Vec<u8> needs { Win, Mem, Ocr, Desk } {
     let _ = Desk.destroy(o.window)
-    let _ = Win.set_foreground(o.previous)
+    // After sending, the launcher is what comes to the front.
+    if step != .Send { let _ = Win.set_foreground(o.previous) }
     let dib: Vec<u8> = []
-    if step == .Finish && o.kind != .Scroll && o.kind != .Record {
+    if (step == .Finish || step == .Send) && o.kind != .Scroll && o.kind != .Record {
         // The picture does not wait long for the second copy.
         let waited: u32 = 0u32
         while o.hdr.process != 0u64 && !o.hdr_copied() && waited < 800u32 { Win.pause(5u32); waited += 5u32 }

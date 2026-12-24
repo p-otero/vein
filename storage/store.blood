@@ -52,6 +52,10 @@ pub struct Settings {
     check_updates: bool = true
     engine: u64 = 0u64
     ignored: Vec<str> = []
+    /// The features that are off, one in each bit.
+    off: u32 = 0u32
+    /// The project of T3 Code that got the last thread.
+    project: str = ""
 }
 
 pub struct CommandState { hotkey: Hotkey = Hotkey {}, alias: str = "", uses: i64 = 0i64, used: i64 = 0i64 }
@@ -197,11 +201,12 @@ pub fn open_store(path: str) -> Database needs { std.sys.Fs, Sql } fails { DbErr
     errdefer Database.close(db)
     db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA cache_size = -512;")?
     // Databases that are up to date, almost all of them, are only read.
-    if has_table(mut db, "snippets")? && has_column(mut db, "clipboard_entries", "image_text")? && has_column(mut db, "applications", "working_directory")? && has_column(mut db, "command_config", "alias")? {
+    if has_table(mut db, "time_spans")? && has_column(mut db, "clipboard_entries", "image_text")? && has_column(mut db, "applications", "working_directory")? && has_column(mut db, "command_config", "alias")? {
         describe_entries(mut db)?
         return db
     }
     db.exec(SCHEMA)?
+    db.exec(TIME_SCHEMA)?
     if !has_column(mut db, "command_config", "alias")? {
         db.exec("ALTER TABLE command_config ADD COLUMN alias TEXT; ALTER TABLE command_config ADD COLUMN use_count INTEGER NOT NULL DEFAULT 0; ALTER TABLE command_config ADD COLUMN last_used_at INTEGER NOT NULL DEFAULT 0;")?
     }
@@ -413,7 +418,7 @@ pub fn record_command_use(mut db: Database, key: str, now: i64) needs { std.sys.
     let _ = db.query("INSERT INTO command_config (command_id, use_count, last_used_at) VALUES (?1, 1, ?2) ON CONFLICT(command_id) DO UPDATE SET use_count = use_count + 1, last_used_at = excluded.last_used_at", [t(key), n(now)])?
 }
 
-fn setting(mut db: Database, name: str) -> str needs { std.sys.Fs, Sql } fails { DbError } {
+pub fn setting(mut db: Database, name: str) -> str needs { std.sys.Fs, Sql } fails { DbError } {
     let rows = db.query("SELECT value FROM settings WHERE name = ?1", [t(name)])?
     cell_text(rows, 0u64, 0u64)
 }
@@ -435,6 +440,8 @@ pub fn load_settings(mut db: Database) -> Settings needs { std.sys.Fs, Sql } fai
     let updates = setting(mut db, "check-updates")?
     s.check_updates = updates.len() == 0u64 || updates == "1"
     s.engine = engine_named(setting(mut db, "search-engine")?)
+    s.off = features_from(setting(mut db, "features-off")?)
+    s.project = setting(mut db, "thread-project")?
     let rows = db.query("SELECT name FROM ignored_apps ORDER BY name", [])?
     for r in 0u64..rows.len() { s.ignored.push(cell_text(rows, r, 0u64)) }
     s

@@ -1,0 +1,243 @@
+/// Threads of T3 Code: starting one in a project, and the ones that wait for the user.
+namespace vein
+
+/// A project of T3 Code. They come with the last used first.
+pub struct Project { id: str, title: str, folder: str }
+
+/// The folder where T3 Code keeps the threads that belong to no project.
+pub fn Project.is_scratch(p: Project) -> bool { p.folder.ends_with("\\.t3\\scratch") }
+
+/// A thread that asked something and waits for the answer.
+pub struct Waiting { thread: str, title: str, project: str, since: i64 }
+
+/// What a new thread needs.
+pub struct NewThread { project: str, message: str, image: str = "", worktree: bool = false, open: bool = false }
+
+@derive(Copy, Eq) pub enum ThreadAction { Start, StartAndOpen, Worktree, ChangeProject, RemoveImage }
+
+pub fn Launcher.thread_actions(l: Launcher) -> Vec<ThreadAction> { if l.image.len() > 0u64 { [.Start, .StartAndOpen, .Worktree, .ChangeProject, .RemoveImage] } else { [.Start, .StartAndOpen, .Worktree, .ChangeProject] } }
+
+pub fn Launcher.project_at(l: Launcher, id: str) -> Option<u64> {
+    for i in 0u64..l.projects.len() { if l.projects[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn Launcher.project_title(l: Launcher, id: str) -> str { if l.project_at(id) is .Some(i) { l.projects[i].title.clone() } else { "" } }
+
+pub fn Launcher.set_threads(mut l: Launcher, move projects: Vec<Project>, move waiting: Vec<Waiting>) {
+    l.projects = move projects
+    l.waiting = move waiting
+    if l.nav.view == .Root { l.collect_root() }
+    if l.nav.view == .Compose && l.project_at(l.project) is .None { l.project = l.usual_project() }
+    if l.nav.view == .Threads { l.collect_threads() }
+    if l.nav.view == .Time { l.collect_time() }
+}
+
+/// The projects that a word names: by the start of their title or of their folder.
+fn Launcher.projects_named(mut l: Launcher, word: str) -> Vec<u64> {
+    let wanted = l.finder.folded(word)
+    let exact: Vec<u64> = []
+    let found: Vec<u64> = []
+    if wanted.len() == 0u64 { return found }
+    for i in 0u64..l.projects.len() {
+        let title = l.finder.folded(l.projects[i].title)
+        let folder = l.finder.folded(file_name(l.projects[i].folder))
+        if title == wanted || folder == wanted { exact.push(i) } else if title.starts_with(wanted) || folder.starts_with(wanted) { found.push(i) }
+    }
+    for f in found { exact.push(f) }
+    exact
+}
+
+fn Launcher.project_row(l: Launcher, i: u64) -> RootItem { RootItem { kind: .Project, id: l.projects[i].id.clone(), title: l.projects[i].title.clone(), folder: "Write the message" } }
+fn Launcher.thread_row(l: Launcher, i: u64, message: str) -> RootItem { RootItem { kind: .Thread, id: l.projects[i].id.clone(), title: "Start in ${l.projects[i].title}", folder: message.clone() } }
+
+/// What `t3` offers with the text after it: a project and a message, or a message for any project.
+fn Launcher.thread_rows(mut l: Launcher, text: str) -> Vec<RootItem> {
+    let rows: Vec<RootItem> = []
+    let word = cut(text, 0u64, text.find(" ") ?? text.len())
+    let rest = cut(text, word.len(), text.len()).trim()
+    let named = l.projects_named(word)
+    if text.len() == 0u64 { for i in 0u64..l.projects.len() { rows.push(l.project_row(i)) }; return rows }
+    for i in named { rows.push(if rest.len() > 0u64 { l.thread_row(i, rest) } else { l.project_row(i) }) }
+    if named.len() > 0u64 && rest.len() == 0u64 { return rows }
+    // The first word may also be the start of the message.
+    for i in 0u64..l.projects.len() { if !named.contains(i) { rows.push(l.thread_row(i, text)) } }
+    rows
+}
+
+fn Launcher.track_row(l: Launcher, name: str) -> RootItem {
+    let today = l.tracking.total(name, l.time.today(), l.time.now, l.time.now)
+    let verb = if l.tracking.runs(name) { "Stop" } else if l.tracking.running() is .Some(_) { "Switch to" } else { "Track" }
+    RootItem { kind: .Track, id: name.clone(), title: "$verb $name", folder: if today >= MINUTE { "${hours(today)} today" } else { "" } }
+}
+
+/// The text after a word that calls a command by its name, such as `t3` or its alias.
+fn Launcher.called(l: Launcher, query: str, c: CommandId) -> Option<str> {
+    if !l.offers_command(c) { return .None }
+    let text = query.trim_start()
+    let lower = std.text.lower(text)
+    let names: Vec<str> = [std.text.lower(l.alias_of(c))]
+    for d in commands() { if d.id == c { for w in d.words { names.push(w.clone()) } } }
+    for name in names { if name.len() > 0u64 && lower.len() == text.len() && lower.starts_with("$name ") { return .Some(cut(text, name.len(), text.len()).trim()) } }
+    .None
+}
+
+/// Rows for a query that starts with a command that takes a text, instead of the usual ones.
+fn Launcher.called_rows(mut l: Launcher, query: str) -> Option<Vec<RootItem>> {
+    if l.called(query, .NewThread) is .Some(text) && l.projects.len() > 0u64 { return .Some(l.thread_rows(text)) }
+    let .Some(text) = l.called(query, .TrackTime) else { return .None }
+    let rows: Vec<RootItem> = []
+    let (names, exact) = l.time_matches(text)
+    for n in names { rows.push(l.track_row(n)) }
+    if !exact { rows.push(RootItem { kind: .Track, id: text.clone(), title: "New project “$text”", folder: "Start tracking it" }) }
+    .Some(move rows)
+}
+
+/// What needs the user when the launcher opens: time away, and threads that wait.
+fn Launcher.urgent_rows(l: Launcher) -> Vec<RootItem> {
+    let rows: Vec<RootItem> = []
+    let away = l.tracking.away()
+    if away > 0i64 && l.offers(.Time) && l.tracking.running() is .Some(i) {
+        rows.push(RootItem { kind: .Away, id: "remove", title: "Remove the ${if away >= HOUR { hours(away) } else { "${away / MINUTE} min" }} you were away", folder: "${l.time.day_time(l.tracking.away_from)} – ${l.time.day_time(l.tracking.away_to)} · ${l.tracking.spans[i].project}" })
+        rows.push(RootItem { kind: .Away, id: "keep", title: "Keep them", folder: "It was work" })
+    }
+    if l.offers(.Threads) { for w in l.waiting { rows.push(RootItem { kind: .Waiting, id: w.thread.clone(), title: "${w.project} is waiting for you", folder: w.title.clone() }) } }
+    rows
+}
+
+// ---- The view with the projects ----
+
+fn Launcher.collect_threads(mut l: Launcher) {
+    let wanted = l.finder.folded(l.nav.text().trim())
+    let rows: Vec<RootItem> = []
+    for i in 0u64..l.projects.len() {
+        let hay = l.finder.folded("${l.projects[i].title} ${file_name(l.projects[i].folder)}")
+        if hay.contains(wanted) { rows.push(RootItem { kind: .Project, id: l.projects[i].id.clone(), title: l.projects[i].title.clone(), folder: l.projects[i].folder.clone() }) }
+    }
+    for w in l.waiting { if l.finder.folded("${w.title} ${w.project}").contains(wanted) { rows.push(RootItem { kind: .Waiting, id: w.thread.clone(), title: w.title.clone(), folder: w.project.clone(), used: w.since }) } }
+    l.thread_list = move rows
+    l.nav.clamp(l.thread_list.len())
+}
+
+/// How many of the rows are projects. The threads that wait come after a heading.
+pub fn Launcher.project_rows(l: Launcher) -> u64 { let n: u64 = 0u64; for r in l.thread_list { if r.kind == .Project { n += 1u64 } }; n }
+
+// ---- Writing the message ----
+
+/// Whether there is a message that closing the window must not lose.
+pub fn Launcher.composing(l: Launcher) -> bool { l.nav.view == .Compose && (l.draft.text.trim_view().len() > 0u64 || l.image.len() > 0u64) }
+
+/// Keep what was written when another view opens.
+fn Launcher.leave_message(mut l: Launcher) {
+    if l.nav.view != .Compose { return }
+    l.message = l.draft.text.clone()
+    l.draft = Field { lines: true }
+    l.in_draft = false
+}
+
+pub fn Launcher.compose(mut l: Launcher, project: str) {
+    l.project = project.clone()
+    let origin = l.nav.origin
+    l.open_view(.Compose, origin)
+    l.release_preview()
+    l.input = Field {}
+    l.draft = Field.of(l.message, true)
+    l.in_draft = true
+    l.reveal = true
+    l.say(if l.worktree { "New worktree · default model" } else { "Project folder · default model" })
+}
+
+/// The project of the last thread, or the one that T3 Code used last.
+fn Launcher.usual_project(l: Launcher) -> str {
+    if l.project_at(l.settings.project) is .Some(_) { l.settings.project.clone() } else if l.projects.len() > 0u64 { l.projects[0u64].id.clone() } else { "" }
+}
+
+/// Back to the list, with the message kept.
+fn Launcher.to_projects(mut l: Launcher) {
+    let origin = l.nav.origin
+    l.go_from(.Threads, origin)
+    for i in 0u64..l.thread_list.len() { if l.thread_list[i].id == l.project { l.nav.selected = i } }
+}
+
+/// Write a message about a picture, for the project that was used last.
+pub fn Launcher.compose_with(mut l: Launcher, image: str, previous: u64) {
+    if previous != 0u64 { l.previous = previous }
+    l.recording = .None
+    l.editing = .None
+    l.nav.origin = .Hotkey
+    let project = if l.nav.view == .Compose { l.project.clone() } else { l.usual_project() }
+    l.compose(project)
+    l.image = image.clone()
+    l.thumb = .None
+    l.ask(.LoadThreads)
+}
+
+fn Launcher.forget_image(mut l: Launcher) { l.image = ""; l.thumb = .None }
+
+pub fn Launcher.run_thread(mut l: Launcher, a: ThreadAction) {
+    l.nav.close_actions()
+    match a {
+        .Start => l.start_thread(false)
+        .StartAndOpen => l.start_thread(true)
+        .Worktree => { l.worktree = !l.worktree; l.say(if l.worktree { "New worktree · default model" } else { "Project folder · default model" }) }
+        .ChangeProject => l.to_projects()
+        .RemoveImage => l.forget_image()
+    }
+}
+
+fn Launcher.start_thread(mut l: Launcher, open: bool) {
+    let message = l.draft.text.trim()
+    if message.len() == 0u64 { l.say("Write what you want first"); return }
+    if l.project_at(l.project) is .None { l.to_projects(); return }
+    let image = l.image.clone()
+    let project = l.project.clone()
+    l.draft = Field { lines: true }
+    l.message = ""
+    l.forget_image()
+    let worktree = l.worktree
+    l.worktree = false
+    l.send_thread(NewThread { project: move project, message: move message, image: move image, worktree, open })
+}
+
+/// Hand a thread over and close: the user goes on with what they were doing.
+fn Launcher.send_thread(mut l: Launcher, move t: NewThread) {
+    let title = l.project_title(t.project)
+    l.settings.project = t.project.clone()
+    l.ask(.SaveSetting("thread-project", t.project.clone()))
+    l.ask(.StartThread(move t))
+    l.leave_message()
+    l.nav.show_root()
+    l.nav.set_text("")
+    l.sync_input()
+    l.hide()
+    l.status = "Starting a thread in $title…"
+}
+
+/// T3 Code did not take a thread: put it back so nothing written is lost.
+pub fn Launcher.thread_failed(mut l: Launcher, t: NewThread, why: str) {
+    if l.writing() || l.message.trim_view().len() > 0u64 {
+        // The user is already writing something else, so it goes where it can be pasted from.
+        l.ask(.CopyText(t.message.clone()))
+    } else {
+        l.nav.show_root()
+        l.message = t.message.clone()
+        l.compose(t.project)
+        l.image = t.image.clone()
+        l.worktree = t.worktree
+    }
+    l.status = "T3 Code did not start it: ${first_chars(one_line(why), 160u64)}"
+}
+
+/// Keys while writing a message. Returns whether the key was used.
+fn Launcher.on_message_key(mut l: Launcher, k: Key) -> bool {
+    if k.vk == VK_TAB { l.toggle_actions(); return true }
+    if l.nav.mode == .Actions {
+        if k.vk == VK_UP || k.vk == VK_DOWN { l.step(k.vk == VK_DOWN); return true }
+        if k.vk == VK_ENTER { l.execute_action(l.nav.action); return true }
+        l.nav.close_actions()
+    }
+    if k.vk == VK_ENTER && !k.shift && !k.alt { l.start_thread(k.ctrl); return true }
+    if k.vk == VK_BACK && l.draft.text.len() == 0u64 && !k.repeat { l.to_projects(); return true }
+    if k.ctrl && !k.alt && (k.vk == 75u32 || k.vk == 188u32) { return l.on_command(k.vk, k.shift) }
+    false
+}

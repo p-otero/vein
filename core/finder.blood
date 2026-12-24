@@ -177,6 +177,13 @@ fn Finder.prepare(mut f: Finder, hay: str, plain: bool) {
 }
 
 /// The letter without its accent.
+/// A text in lower case and without accents, to compare it with another one.
+pub fn Finder.folded(mut f: Finder, text: str) -> str {
+    let out = std.text.Builder.new()
+    for c in text.chars() { if std.text.Char.check(f.bare(lower_of(c))) is .Some(k) { out.push_char(k) } }
+    out.finish()
+}
+
 fn Finder.bare(mut f: Finder, c: u32) -> u32 {
     if c < 192u32 || c > 0x2184u32 { return c }
     if f.accents.len() == 0u64 { for k in ACCENTS.chars() { let n: u32 = k; f.accents.push(n) } }

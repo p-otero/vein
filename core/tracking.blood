@@ -1,0 +1,266 @@
+/// Time spent on each project: what is running, the day and the week. Nothing runs meanwhile:
+/// it only keeps when each part started and ended.
+namespace vein
+
+const DAYS_KEPT: i64 = 14i64
+/// A shorter time with the PC locked is not worth asking about.
+const AWAY_LEAST: i64 = 5i64 * MINUTE
+
+/// A stretch of time spent on a project. It ends at zero while it is running.
+pub struct Span { id: i64 = 0i64, project: str, from: i64, to: i64 }
+
+pub struct Tracking {
+    /// The ones since the Monday of last week, in order.
+    spans: Vec<Span> = []
+    /// Every project with time, the last one first.
+    names: Vec<str> = []
+    /// When the PC was locked and unlocked with a project running, until the user decides.
+    away_from: i64 = 0i64
+    away_to: i64 = 0i64
+}
+
+/// `1:05`: hours and minutes.
+pub fn hours(ms: i64) -> str { let m = std.num.max(ms, 0i64) / MINUTE; "${m / 60i64}:${two(m % 60i64)}" }
+
+/// `1:05:09`
+pub fn clock(ms: i64) -> str { let s = std.num.max(ms, 0i64) / 1000i64; "${s / 3600i64}:${two(s / 60i64 % 60i64)}:${two(s % 60i64)}" }
+
+/// The time of the day of a moment, such as `9:05`.
+pub fn Moment.day_time(m: Moment, at: i64) -> str {
+    let local = at + m.offset
+    let minutes = (local - div_floor(local, DAY) * DAY) / MINUTE
+    "${minutes / 60i64}:${two(minutes % 60i64)}"
+}
+
+/// When the Monday of this week started.
+pub fn Moment.monday(m: Moment) -> i64 {
+    // 1970-01-01 was a Thursday.
+    let day = div_floor(m.now + m.offset, DAY)
+    (day - (day + 3i64) % 7i64) * DAY - m.offset
+}
+
+pub fn Tracking.running(t: Tracking) -> Option<u64> {
+    for i in 0u64..t.spans.len() { if t.spans[i].to == 0i64 { return .Some(i) } }
+    .None
+}
+
+pub fn Tracking.runs(t: Tracking, project: str) -> bool { if t.running() is .Some(i) { t.spans[i].project == project } else { false } }
+
+/// Time between two moments, on a project or on all of them when it is empty.
+pub fn Tracking.total(t: Tracking, project: str, from: i64, to: i64, now: i64) -> i64 {
+    let all: i64 = 0i64
+    for s in t.spans {
+        if project.len() > 0u64 && s.project != project { continue }
+        let a = std.num.max(s.from, from)
+        let b = std.num.min(if s.to == 0i64 { now } else { s.to }, to)
+        if b > a { all += b - a }
+    }
+    all
+}
+
+pub fn Tracking.away(t: Tracking) -> i64 { if t.away_from > 0i64 && t.away_to - t.away_from >= AWAY_LEAST && t.running() is .Some(_) { t.away_to - t.away_from } else { 0i64 } }
+
+const WEEK_DAYS: [str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+pub fn week_day(i: u64) -> str { WEEK_DAYS[i] }
+
+/// A week as a table that a spreadsheet takes: a row for each project and a column for each day.
+pub fn Tracking.week_table(t: Tracking, monday: i64, now: i64) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("Project")
+    for d in 0u64..7u64 { out.push_str("\t${WEEK_DAYS[d]}") }
+    out.push_str("\tTotal")
+    for name in t.names { if t.total(name, monday, monday + 7i64 * DAY, now) >= MINUTE { t.week_row(mut out, name, name, monday, now) } }
+    t.week_row(mut out, "Total", "", monday, now)
+    out.finish()
+}
+
+fn Tracking.week_row(t: Tracking, mut out: std.text.Builder, title: str, project: str, monday: i64, now: i64) {
+    out.push_str("\r\n$title")
+    for d in 0i64..7i64 { out.push_str("\t${hours(t.total(project, monday + d * DAY, monday + (d + 1i64) * DAY, now))}") }
+    out.push_str("\t${hours(t.total(project, monday, monday + 7i64 * DAY, now))}")
+}
+
+/// The times of a project today, such as `9:00-10:30 12:00-`. Only what started today.
+pub fn Tracking.today_text(t: Tracking, project: str, m: Moment) -> str {
+    let parts: Vec<str> = []
+    for s in t.spans { if s.project == project && s.from >= m.today() { parts.push("${m.day_time(s.from)}-${if s.to == 0i64 { "" } else { m.day_time(s.to) }}") } }
+    std.text.join(parts, "  ")
+}
+
+/// The minutes of a time of the day such as `9`, `9:05` or `09.05`.
+fn minutes_of(text: str) -> Option<i64> {
+    let parts = text.replace(".", ":").split(":")
+    if parts.len() > 2u64 { return .None }
+    let h = std.num.parse_u64(parts[0u64]) ?? return .None
+    let m = if parts.len() == 2u64 { std.num.parse_u64(parts[1u64]) ?? return .None } else { 0u64 }
+    if h > 24u64 || m > 59u64 || h * 60u64 + m > 1440u64 { return .None }
+    .Some((h * 60u64 + m).to_i64())
+}
+
+/// The times that the user wrote for today. Fails with what to tell them.
+pub fn parse_times(text: str, m: Moment) -> Result<Vec<(i64, i64)>, str> {
+    let found: Vec<(i64, i64)> = []
+    let bare = text.replace("–", "-").replace(",", " ").replace(" -", "-").replace("- ", "- ")
+    for part in bare.split(" ") {
+        if part.len() == 0u64 { continue }
+        let ends = part.split("-")
+        if ends.len() != 2u64 { return .Err("Write each time as 9:00-10:30") }
+        let .Some(a) = minutes_of(ends[0u64]) else { return .Err("${part} is not a time") }
+        let from = m.today() + a * MINUTE
+        let to: i64 = 0i64
+        if ends[1u64].len() > 0u64 {
+            let .Some(b) = minutes_of(ends[1u64]) else { return .Err("${part} is not a time") }
+            to = m.today() + b * MINUTE
+            if to <= from { return .Err("$part ends before it starts") }
+        }
+        if from > m.now || to > m.now + MINUTE { return .Err("$part has not happened yet") }
+        if found.len() > 0u64 {
+            let (_, last) = found[found.len() - 1u64]
+            if last == 0i64 { return .Err("Only the last time can be open") }
+            if from < last { return .Err("$part starts before the previous one ends") }
+        }
+        found.push((from, to))
+    }
+    .Ok(found)
+}
+
+// ---- In the launcher ----
+
+@derive(Copy, Eq) pub enum TimeAction { StartOrStop, Correct, CopyWeek, CopyLastWeek, Forget }
+pub fn time_actions() -> Vec<TimeAction> { [.StartOrStop, .Correct, .CopyWeek, .CopyLastWeek, .Forget] }
+
+pub fn Launcher.set_tracking(mut l: Launcher, move t: Tracking) {
+    let selected = l.selected_project()
+    let before = if l.tracking.running() is .Some(i) { l.tracking.spans[i].id } else { 0i64 }
+    l.tracking = move t
+    // What just started goes first, and stays selected.
+    if l.tracking.running() is .Some(i) { if l.tracking.spans[i].id != before { selected = l.tracking.spans[i].project.clone() } }
+    l.index_root()
+    if l.nav.view == .Root { l.collect_root() }
+    if l.nav.view == .Time { l.collect_time(); for i in 0u64..l.time_rows.len() { if l.time_rows[i] == selected { l.nav.selected = i } } }
+}
+
+/// The projects that time can go to: the ones with time, and then the ones of T3 Code.
+fn Launcher.time_names(l: Launcher) -> Vec<str> {
+    let names: Vec<str> = []
+    if l.tracking.running() is .Some(i) { names.push(l.tracking.spans[i].project.clone()) }
+    for n in l.tracking.names { if !names.contains(n) { names.push(n.clone()) } }
+    if l.offers(.Threads) { for p in l.projects { if !p.is_scratch() && !names.contains(p.title) { names.push(p.title.clone()) } } }
+    names
+}
+
+/// The projects that match what is written, those that start with it first, and whether one of
+/// them is exactly that.
+fn Launcher.time_matches(mut l: Launcher, text: str) -> (Vec<str>, bool) {
+    let wanted = l.finder.folded(text.trim())
+    let first: Vec<str> = []
+    let rest: Vec<str> = []
+    let exact = false
+    for name in l.time_names() {
+        let n = l.finder.folded(name)
+        if n == wanted { exact = true }
+        if n.starts_with(wanted) { first.push(name.clone()) } else if n.contains(wanted) { rest.push(name.clone()) }
+    }
+    for r in rest { first.push(r.clone()) }
+    (first, exact || wanted.len() == 0u64)
+}
+
+fn Launcher.collect_time(mut l: Launcher) {
+    let text = l.nav.text().trim()
+    let (found, exact) = l.time_matches(text)
+    l.time_rows = move found
+    l.time_new = !exact
+    if !exact { l.time_rows.push(move text) }
+    l.nav.clamp(l.time_rows.len())
+}
+
+pub fn Launcher.selected_project(l: Launcher) -> str { if l.nav.view == .Time && l.nav.selected < l.time_rows.len() { l.time_rows[l.nav.selected].clone() } else { "" } }
+
+/// Start a project, change to it, or stop it when it is the one running.
+fn Launcher.track(mut l: Launcher, project: str) {
+    if project.len() == 0u64 { return }
+    if l.tracking.runs(project) { l.stop_tracking(); return }
+    l.ask(.Track(project.clone()))
+    if l.nav.view == .Time { l.nav.set_text(""); l.sync_input(); l.nav.selected = 0u64 } else { l.hide() }
+    l.status = "Tracking $project"
+}
+
+pub fn Launcher.stop_tracking(mut l: Launcher) {
+    let .Some(i) = l.tracking.running() else { l.say("No project is running"); return }
+    let project = l.tracking.spans[i].project.clone()
+    let today = l.tracking.total(project, l.time.today(), l.time.now, l.time.now)
+    l.ask(.StopTracking)
+    if l.nav.view != .Time { l.hide() }
+    l.status = "Stopped · $project ${hours(today)} today"
+}
+
+/// What Enter does with the selected project.
+pub fn Launcher.time_verb(l: Launcher) -> str { if l.tracking.runs(l.selected_project()) { "Stop" } else if l.tracking.running() is .Some(_) { "Switch" } else { "Start" } }
+
+pub fn Launcher.run_time(mut l: Launcher, a: TimeAction) {
+    let project = l.selected_project()
+    let monday = l.time.monday()
+    if a is .Forget && l.confirming != .ForgetProject {
+        l.confirming = .ForgetProject
+        l.status = "Press it again to delete all the time of $project"
+        return
+    }
+    l.confirming = .None
+    l.nav.close_actions()
+    match a {
+        .StartOrStop => l.track(project)
+        .Correct => {
+            if project.len() == 0u64 { return }
+            let times = l.tracking.today_text(project, l.time)
+            l.edit(.Times(project.clone()), times)
+            l.status = "Times of $project today, such as 9:00-10:30 12:00-"
+        }
+        .CopyWeek => { l.ask(.CopyText(l.tracking.week_table(monday, l.time.now))); l.say("Copied this week") }
+        .CopyLastWeek => { l.ask(.CopyText(l.tracking.week_table(monday - 7i64 * DAY, l.time.now))); l.say("Copied last week") }
+        .Forget => { l.status = "Deleted the time of $project"; l.ask(.ForgetProject(move project)) }
+    }
+}
+
+/// Store the times written for a project. Returns whether they were right.
+fn Launcher.save_times(mut l: Launcher, project: str, text: str) -> bool {
+    match parse_times(text, l.time) {
+        .Err(why) => { l.status = move why; false }
+        .Ok(times) => {
+            let open = false
+            for t in times { if t.1 == 0i64 { open = true } }
+            if open && l.tracking.running() is .Some(i) && l.tracking.spans[i].project != project { l.say("Another project is running: give the last time an end"); return false }
+            l.ask(.ReplaceToday(project.clone(), move times))
+            l.status = "Corrected · $project"
+            true
+        }
+    }
+}
+
+test "tracking: totals, weeks and the time of a day" {
+    // Thursday 2026-12-24, 12:00 in a place one hour ahead.
+    let m = Moment { now: 1798110000000i64, offset: HOUR }
+    assert m.day_time(m.now) == "12:00" && m.today() == m.now - 12i64 * HOUR && m.monday() == m.today() - 3i64 * DAY
+    let t = Tracking { names: ["vein", "web"], spans: [
+        Span { project: "web", from: m.monday() + 9i64 * HOUR, to: m.monday() + 10i64 * HOUR }
+        Span { project: "web", from: m.today() - HOUR, to: m.today() + HOUR }
+        Span { project: "vein", from: m.now - 90i64 * MINUTE, to: 0i64 }
+    ] }
+    assert t.runs("vein") && !t.runs("web") && t.total("web", m.today(), m.now, m.now) == HOUR && hours(t.total("", m.monday(), m.now, m.now)) == "4:30"
+    assert clock(3909000i64) == "1:05:09" && hours(-5i64) == "0:00"
+    let table = t.week_table(m.monday(), m.now)
+    assert table.contains("\r\nvein\t0:00\t0:00\t0:00\t1:30\t0:00\t0:00\t0:00\t1:30") && table.ends_with("\r\nTotal\t1:00\t0:00\t1:00\t2:30\t0:00\t0:00\t0:00\t4:30")
+    assert t.today_text("vein", m) == "10:30-" && t.today_text("web", m) == ""
+    t.away_from = m.now - 4i64 * MINUTE
+    t.away_to = m.now
+    assert t.away() == 0i64
+    t.away_from = m.now - 42i64 * MINUTE
+    assert t.away() == 42i64 * MINUTE
+}
+
+test "tracking: the times that the user writes" {
+    let m = Moment { now: 1798110000000i64, offset: HOUR }
+    let ok = parse_times(" 9-10:30, 10.45–11:00  11:30- ", m)
+    assert ok is .Ok(v) && v.len() == 3u64 && v[0u64] == (m.today() + 9i64 * HOUR, m.today() + 10i64 * HOUR + 30i64 * MINUTE) && v[2u64].1 == 0i64
+    for bad in ["9", "10:00-9:00", "a-b", "9:00- 10:00-11:00", "9:00-10:00 9:30-11:00", "13:00-", "9:00-25:00", "9:60-10:00"] { assert parse_times(bad, m) is .Err(_) }
+    assert parse_times("", m) is .Ok(v) && v.len() == 0u64
+}

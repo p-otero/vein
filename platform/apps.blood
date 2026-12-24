@@ -178,13 +178,15 @@ fn pixels_of(bitmap: u64, w: u32, h: u32) -> image.Image needs { Win } {
 /// The name of the file that keeps an icon.
 fn icon_key(id: str, name: str) -> str { content_hash([id, "\0", name]) }
 
-pub fn serve_apps(k: Lanes, folder: str) needs { std.sys.Fs, Win, Mem, Com, Ole } {
+pub fn serve_apps(k: Lanes, folder: str, home: str) needs { std.sys.Fs, Win, Mem, Com, Ole, Sql, Ocr, Desk } {
     let _ = Win.com_start(0u64, 2u32)
     let waiting: Vec<AppJob> = []
     loop {
         let job: AppJob = try { if waiting.len() > 0u64 { waiting.remove(0u64)? } else { k.apps.recv()? } } catch { _ => break }
         match move job {
             .Discover => k.tell(.Apps(installed_apps()))
+            .Threads => { let (projects, asking) = read_threads(home); k.tell(.Threads(move projects, move asking)) }
+            .Start(one) => { let (link, error) = start_thread_in(home, one); k.tell(.Started(move one, link, error)) }
             .Icons(first) => {
                 let wanted = move first
                 // Typing asks for icons on every key, so they are resolved in one batch.

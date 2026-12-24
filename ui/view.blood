@@ -11,7 +11,7 @@ const HEADING: f32 = 28.0
 const FOOTER: f32 = 459.0
 const PREVIEW_CHARS: i64 = 20000i64
 
-@derive(Copy, Eq) pub enum Act { None, Row(u64), Action(u64), Filter(u64), Actions, SaveDraft, NewSnippet, Download, Query, Draft }
+@derive(Copy, Eq) pub enum Act { None, Row(u64), Action(u64), Filter(u64), Actions, SaveDraft, NewSnippet, Download, Gear, Tracking, ChangeProject, Query, Draft }
 @derive(Copy, Eq) pub enum Role { Button, Option, Menu, MenuItem, Edit, Status, Text }
 
 pub struct Hit { r: Rect, act: Act, role: Role, label: str, on: bool = false }
@@ -60,13 +60,17 @@ pub fn Look.draw(mut v: Look, mut l: Launcher) needs { Win } {
     v.c.clear(POPOVER)
     v.list = rect(0.0, 0.0, 0.0, 0.0)
     v.pane = rect(0.0, 0.0, 0.0, 0.0)
-    v.search_bar(l)
+    if l.nav.view == .Compose { v.message_bar(l) } else { v.search_bar(l) }
+    v.gear(l)
     v.c.hairline(0.0, 48.0, WIDTH, 0.0, BORDER)
     match l.nav.view {
         .Root => v.root(mut l)
         .Clipboard => { v.filters(l); v.clipboard(mut l) }
         .Files => v.files(mut l)
-        .Settings => v.settings(mut l)
+        .Settings => { v.pages(l); v.settings(mut l) }
+        .Threads => v.threads(mut l)
+        .Compose => v.compose(mut l)
+        .Time => v.time(mut l)
         .Snippets => if l.drafting() { v.editor(mut l) } else { v.snippets(mut l) }
     }
     v.c.hairline(0.0, FOOTER, WIDTH, 0.0, BORDER)
@@ -82,6 +86,7 @@ fn Look.search_bar(mut v: Look, l: Launcher) needs { Win } {
         .Alias(_, _) => hint = "Alias"
         .ClipLabel(_) => { icon = .Pin; hint = "Label for this item" }
         .ClipSnippet(_) | .Snippet(_) => { icon = .TextQuote; hint = "Name of the snippet" }
+        .Times(_) => { icon = .Timer; hint = "9:00-10:30 12:00-" }
         .None => if !(l.recording is .None) { icon = .Keyboard; hint = "Press the new shortcut…" } else {
             match l.nav.view {
                 .Root => hint = "Search Vein…"
@@ -89,12 +94,14 @@ fn Look.search_bar(mut v: Look, l: Launcher) needs { Win } {
                 .Files => { icon = .FileSearch; hint = "Search files by name…" }
                 .Settings => { icon = .Settings; hint = "Search settings…" }
                 .Snippets => { icon = .TextQuote; hint = "Search snippets…" }
+                .Threads | .Compose => { icon = .Send; hint = "Which project?" }
+                .Time => { icon = .Timer; hint = "Search or name a project…" }
             }
         }
     }
     v.c.icon(icon, 16.0, 16.0, 16.0, MUTED_FOREGROUND)
     let x = v.query_x
-    let room = WIDTH - 16.0 - x
+    let room = WIDTH - 48.0 - x
     let y: f32 = 14.0
     v.hit(rect(x, 0.0, room, 48.0), .Query, .Edit, hint, !l.in_draft)
     let f: view Field = l.input
@@ -115,6 +122,15 @@ fn Look.search_bar(mut v: Look, l: Launcher) needs { Win } {
     else { v.c.draw_items(shaped.items.view_of(), left, y, ENTRY, FOREGROUND) }
     if !l.in_draft { v.caret(left + at, y, 20.0) }
     v.c.clip = limits
+}
+
+/// The button at the end of the bar, which opens the settings and closes them.
+fn Look.gear(mut v: Look, l: Launcher) {
+    let r = rect(WIDTH - 38.0, 10.0, 28.0, 28.0)
+    let on = l.nav.view == .Settings
+    if on { v.c.round(r, 14.0, PRIMARY, NONE) } else if v.over(r) { v.c.round(r, 14.0, MUTED, NONE) }
+    v.c.icon(.Settings, r.x + 6.0, r.y + 6.0, 16.0, if on { PRIMARY_FOREGROUND } else { MUTED_FOREGROUND })
+    v.hit(r, .Gear, .Button, "Settings", on)
 }
 
 fn Look.caret(mut v: Look, x: f32, y: f32, line: f32) {
@@ -294,12 +310,13 @@ fn Look.root(mut v: Look, mut l: Launcher) needs { Win } {
         v.row(r, i == l.nav.selected, .Row(i), .Option, item.title)
         let middle = r.y + r.h * 0.5
         v.root_icon(l, item, r.x + 10.0, middle - 10.0)
-        let kind = match item.kind { .WebPage => "Browser", .Command => "Command", .Application => if item.packaged { "Store App" } else { "Application" } }
+        let kind = match item.kind { .Project | .Thread | .Waiting => "T3 Code", .Track | .Away => "Track Time", .WebPage => "Browser", .Command => "Command", .Application => if item.packaged { "Store App" } else { "Application" } }
         let right = r.right() - 10.0
         right -= v.right_text(kind, right, middle, CAPTION, MUTED_FOREGROUND) + 8.0
         let hotkey = l.hotkey_label(item.kind, item.id)
         if hotkey.len() > 0u64 { right -= v.keys(hotkey, right, middle) + 8.0 }
-        if item.alias.len() > 0u64 { right -= v.badge(item.alias, right, middle) + 8.0 }
+        let called: view str = if item.alias.len() > 0u64 { item.alias } else { item.word }
+        if called.len() > 0u64 { right -= v.badge(called, right, middle) + 8.0 }
         v.pair(r.x + 38.0, right, middle, item.title, BODY, item.folder)
     }
     v.c.clip = limits
@@ -307,13 +324,18 @@ fn Look.root(mut v: Look, mut l: Launcher) needs { Win } {
 }
 
 fn command_icon(c: CommandId) -> Icon {
-    match c { .AnnotateArea => .Pencil, .CaptureArea => .Crop, .CaptureScroll => .ArrowDown, .CaptureText => .ScanText, .ClipboardHistory => .ClipboardList, .RecordScreen => .Video, .SearchFiles => .FileSearch, .Settings => .Settings, .Snippets => .TextQuote }
+    match c { .AnnotateArea => .Pencil, .CaptureArea => .Crop, .CaptureScroll => .ArrowDown, .CaptureText => .ScanText, .ClipboardHistory => .ClipboardList, .RecordScreen => .Video, .SearchFiles => .FileSearch, .Settings => .Settings, .Snippets => .TextQuote, .NewThread => .Send, .TrackTime => .Timer, .StopTracking => .Square, .UpdateVein => .Download }
 }
 
 fn Look.root_icon(mut v: Look, l: Launcher, item: RootItem, x: f32, y: f32) needs { Win } {
     match item.kind {
         .Command => v.c.icon(command_icon(commands()[command_at(item.id)].id), x + 2.0, y + 2.0, 16.0, FOREGROUND)
         .WebPage => v.c.icon(.Globe, x + 2.0, y + 2.0, 16.0, MUTED_FOREGROUND)
+        .Project => v.c.icon(.Folder, x + 2.0, y + 2.0, 16.0, FOREGROUND)
+        .Thread => v.c.icon(.Send, x + 2.0, y + 2.0, 16.0, FOREGROUND)
+        .Waiting => v.c.icon(.MessageSquare, x + 2.0, y + 2.0, 16.0, FOREGROUND)
+        .Away => v.c.icon(.Timer, x + 2.0, y + 2.0, 16.0, FOREGROUND)
+        .Track => v.c.icon(if l.tracking.runs(item.id) { .Square } else if item.title.starts_with("New") { .Plus } else { .Play }, x + 2.0, y + 2.0, 16.0, FOREGROUND)
         .Application => if l.icons.position(item.id) is .Some(i) {
             v.c.picture(l.icons.pictures[i], fitted(l.icons.pictures[i], rect(x, y, 20.0, 20.0)), 0.0)
         } else {
@@ -337,18 +359,28 @@ fn fitted(p: Picture, r: Rect) -> Rect {
 // ---- Clipboard History ----
 
 fn Look.filters(mut v: Look, l: Launcher) needs { Win } {
+    let names: Vec<str> = []
+    for i in 0u64..FILTERS { names.push(filter_label(i)) }
+    v.choices(names.view_of(), l.filter)
+    let _ = v.right_text(count_of(l.clips.len().to_i64(), "item"), WIDTH - 10.0, 70.0, CAPTION, MUTED_FOREGROUND)
+}
+
+/// The two pages of the settings. A search looks in both, so neither is on.
+fn Look.pages(mut v: Look, l: Launcher) needs { Win } { v.choices(["General", "Features"], if l.input.text.len() > 0u64 { 9u64 } else { l.filter }) }
+
+/// Buttons in a row above a list, with one of them on.
+fn Look.choices(mut v: Look, names: [str], chosen: u64) needs { Win } {
     let x: f32 = 10.0
-    for i in 0u64..FILTERS {
-        let name = filter_label(i)
+    for i in 0u64..names.len() {
+        let name = names[i].clone()
         let w = v.c.measure(name, LABEL)
         let r = rect(x, 57.0, w + 24.0, 26.0)
-        let on = i == l.filter
+        let on = i == chosen
         if on { v.c.round(r, 13.0, PRIMARY, NONE) } else if v.over(r) { v.c.round(r, 13.0, HOVER, NONE) }
         let _ = v.c.text(x + 12.0, 62.0, name, LABEL, if on { PRIMARY_FOREGROUND } else { MUTED_FOREGROUND }, w + 1.0)
         v.hit(r, .Filter(i), .Button, name, on)
         x += r.w + 4.0
     }
-    let _ = v.right_text(count_of(l.clips.len().to_i64(), "item"), WIDTH - 10.0, 70.0, CAPTION, MUTED_FOREGROUND)
 }
 
 fn Look.clipboard(mut v: Look, mut l: Launcher) needs { Win } {
@@ -526,10 +558,22 @@ fn file_icon(f: FileEntry, name: str) -> Icon {
 
 // ---- Settings ----
 
+/// A switch that ends at `right`. Returns how wide it is.
+fn Look.switch(mut v: Look, on: bool, right: f32, middle: f32) -> f32 {
+    v.c.round(rect(right - 32.0, middle - 9.0, 32.0, 18.0), 9.0, if on { PRIMARY } else { KEY_BORDER }, NONE)
+    v.c.round(rect(right - if on { 15.0 } else { 29.0 }, middle - 6.0, 12.0, 12.0), 6.0, if on { PRIMARY_FOREGROUND } else { MUTED_FOREGROUND }, NONE)
+    32.0
+}
+
+fn feature_icon(f: Feature) -> Icon {
+    match f { .Threads => .Send, .Time => .Timer, .Clipboard => .ClipboardList, .Screenshots => .Crop, .Recording => .Video, .Files => .FileSearch, .Snippets => .TextQuote, .Web => .Globe }
+}
+
 fn Look.settings(mut v: Look, mut l: Launcher) needs { Win } {
-    if l.setting_rows.len() == 0u64 { v.empty(body_area(), "No matching settings", "Try other words"); return }
-    let help = "To leave an application out of Clipboard History, select something copied from it and choose Stop Recording This Application."
-    let (top, limits) = v.begin_rows(mut l, l.setting_rows.len(), 52.0)
+    let area = rect(0.0, 87.0, WIDTH, FOOTER - 87.0)
+    if l.setting_rows.len() == 0u64 { v.empty(area, "No matching settings", "Try other words"); return }
+    let help = if l.filter == 1u64 { "A feature that is off leaves the search, frees its shortcuts and does no work in the background. Its data stays." } else { "To leave an application out of Clipboard History, select something copied from it and choose Stop Recording This Application." }
+    let (top, limits) = v.begin_list(mut l, area, l.setting_rows.len().to_f32() * TALL_ROW + 64.0, 6.0 + l.nav.selected.to_f32() * TALL_ROW, TALL_ROW)
     for i in 0u64..l.setting_rows.len() {
         let r = tall_row(top, i)
         if !seen(r, v.list) { continue }
@@ -546,8 +590,13 @@ fn Look.settings(mut v: Look, mut l: Launcher) needs { Win } {
             .UpdateChecks => { icon = .Bell; detail = "Asks GitHub once a day"; used = v.badge(if l.settings.check_updates { "On" } else { "Off" }, right, middle) }
             .Version => {
                 icon = .Download
-                detail = match l.update { .Unknown => "", .Checking => "Checking…", .Latest => "This is the latest version", .Available(n) => "$n is available", .Failed(e) => "Could not check: $e" }
+                detail = match l.update { .Unknown => "", .Checking => "Checking…", .Latest => "This is the latest version", .Available(n) => "$n is available", .Downloading(n, percent) => "Downloading $n · $percent %", .Ready(n) => "$n is ready · a restart changes to it", .Failed(e) => "Could not check: $e" }
                 used = v.badge(VERSION, right, middle)
+            }
+            .Feature(f) => {
+                icon = feature_icon(f)
+                detail = if f == .Threads && !l.has_threads { "T3 Code is not on this PC" } else { f.detail() }
+                used = v.switch(l.offers(f), right, middle)
             }
             .IgnoredApp(_) => { detail = "Not recorded in Clipboard History"; used = v.badge("Ignored", right, middle) }
         }
@@ -596,16 +645,18 @@ pub fn Look.line_of(v: Look, byte: u64) -> u64 {
 }
 
 /// The text of the snippet being written. Its name goes in the search field above.
-fn Look.editor(mut v: Look, mut l: Launcher) needs { Win } {
-    let area = body_area()
+fn Look.editor(mut v: Look, mut l: Launcher) needs { Win } { v.writing_area(mut l, body_area(), "Text to paste") }
+
+/// A text of several lines being written. `hint` tells what it is for.
+fn Look.writing_area(mut v: Look, mut l: Launcher, area: Rect, hint: str) needs { Win } {
     let x: f32 = 16.0
     let width = WIDTH - 32.0
     v.draft_lines = v.c.wrap(l.draft.text, BODY_TALL, width - 2.0, 100000u64)
     let height = v.draft_lines.len().to_f32() * 20.0 + 32.0
     let row = v.line_of(l.draft.caret)
     let (top, limits) = v.begin_list(mut l, area, height, row.to_f32() * 20.0, 52.0)
-    v.hit(area, .Draft, .Edit, "Text to paste", l.in_draft)
-    if l.draft.text.len() == 0u64 { let _ = v.c.text(x, top + 16.0, "Text to paste", BODY_TALL, MUTED_FOREGROUND, width) }
+    v.hit(area, .Draft, .Edit, hint, l.in_draft)
+    if l.draft.text.len() == 0u64 { let _ = v.c.text(x, top + 16.0, hint, BODY_TALL, MUTED_FOREGROUND, width) }
     let from = l.draft.from()
     let to = l.draft.to()
     for i in 0u64..v.draft_lines.len() {
@@ -656,34 +707,51 @@ fn Look.tip(mut v: Look, keys: str, word: str, right: f32, act: Act, label: str)
     x - 14.0
 }
 
+/// The button that updates, and what has arrived while it does. Returns where the next thing goes.
+fn Look.update_button(mut v: Look, l: Launcher, right: f32) -> f32 needs { Win } {
+    let name = match l.update { .Available(version) => "Vein $version", .Ready(_) => "Restart Vein", .Downloading(_, percent) => if percent < 100u64 { "Downloading $percent %" } else { "Checking…" }, _ => return right }
+    let busy = l.update is .Downloading(_, _)
+    let w = if busy { std.f32.max(v.c.measure(name, LABEL), 110.0) } else { v.c.measure(name, LABEL) }
+    let r = rect(right - w - 38.0, FOOTER + 9.0, w + 38.0, 24.0)
+    v.c.round(r, 12.0, if busy { MUTED } else { PRIMARY }, NONE)
+    if l.update is .Downloading(_, percent) {
+        let limits = v.c.limit(rect(r.x, r.y, r.w * percent.to_f32() / 100.0, r.h))
+        v.c.round(r, 12.0, HIGHLIGHT_BORDER, NONE)
+        v.c.clip = limits
+    }
+    let ink = if busy { FOREGROUND } else { PRIMARY_FOREGROUND }
+    v.c.icon(if l.update is .Ready(_) { .RefreshCw } else { .Download }, r.x + 10.0, r.y + 6.0, 12.0, ink)
+    let _ = v.c.text(r.x + 28.0, r.y + 4.0, name, LABEL, ink, w + 1.0)
+    if busy { v.hit(r, .None, .Text, name, false) } else { v.hit(r, .Download, .Button, if l.update is .Ready(_) { "Restart to change to the new version" } else { "Update Vein and restart it" }, false) }
+    r.x - 14.0
+}
+
 fn Look.footer(mut v: Look, l: Launcher) needs { Win } {
     let x = WIDTH - 16.0
     if !(l.editing is .None) || !(l.recording is .None) { x = v.tip("Esc", "Cancel", x, .None, "") }
     else {
-        x = v.tip("Tab", "Actions", x, .Actions, "Show actions")
+        if l.nav.view != .Threads { x = v.tip("Tab", "Actions", x, .Actions, "Show actions") }
         match l.nav.view {
             .Root => {
-                x = v.tip("Enter", "Open", x, .None, "")
-                if l.update is .Available(version) {
-                    let name = "Vein $version"
-                    let w = v.c.measure(name, LABEL)
-                    let r = rect(x - w - 38.0, FOOTER + 9.0, w + 38.0, 24.0)
-                    v.c.round(r, 12.0, PRIMARY, NONE)
-                    v.c.icon(.Download, r.x + 10.0, r.y + 6.0, 12.0, PRIMARY_FOREGROUND)
-                    let _ = v.c.text(r.x + 28.0, r.y + 4.0, name, LABEL, PRIMARY_FOREGROUND, w + 1.0)
-                    v.hit(r, .Download, .Button, "Download the new version", false)
-                    x = r.x - 14.0
-                }
+                x = v.tip("Enter", if l.nav.selected < l.root.len() { match l.root[l.nav.selected].kind { .Thread => "Start", .Track => "Track", .Away => "Choose", _ => "Open" } } else { "Open" }, x, .None, "")
+                x = v.update_button(l, x)
             }
             .Clipboard => { x = v.tip("Enter", "Paste", x, .None, ""); x = v.tip("Ctrl+P", "Pin", x, .None, "") }
             .Files => x = v.tip("Enter", "Open", x, .None, "")
-            .Settings => x = v.tip("Enter", "Change", x, .None, "")
+            .Settings => { x = v.tip("Enter", if l.filter == 1u64 { "Turn On or Off" } else { "Change" }, x, .None, ""); x = v.update_button(l, x) }
+            .Threads => x = v.tip("Enter", "Choose", x, .None, "")
+            .Compose => { x = v.tip("Enter", "Start", x, .None, ""); x = v.tip("Ctrl+Enter", "Start and Open", x, .None, "") }
+            .Time => {
+                x = v.tip("Enter", l.time_verb(), x, .None, "")
+                x = v.tip("Ctrl+C", "Copy Week", x, .None, "")
+            }
             .Snippets => { x = v.tip("Enter", "Paste", x, .None, ""); x = v.tip("Ctrl+N", "New", x, .NewSnippet, "New snippet") }
         }
     }
     if l.drafting() { x = v.tip("Ctrl+Enter", "Save", x, .SaveDraft, "Save the snippet") }
-    let _ = v.c.text(16.0, FOOTER + 13.0, l.status, CAPTION, MUTED_FOREGROUND, x - 16.0)
-    v.hit(rect(16.0, FOOTER + 6.0, x - 16.0, 30.0), .None, .Status, l.status, false)
+    let from = if l.nav.view == .Root && l.offers(.Time) { v.running_chip(l) } else { 16.0 }
+    let _ = v.c.text(from, FOOTER + 13.0, l.status, CAPTION, MUTED_FOREGROUND, x - from)
+    v.hit(rect(from, FOOTER + 6.0, x - from, 30.0), .None, .Status, l.status, false)
 }
 
 /// One entry of the action menu. `group` puts a line above it.
@@ -693,7 +761,7 @@ fn menu_of(l: Launcher) -> Vec<MenuItem> {
     let items: Vec<MenuItem> = []
     match l.nav.view {
         .Root => for a in l.actions_of_root() {
-            let (icon, keys): (Icon, str) = match a { .Open => (.ExternalLink, "Enter"), .RunAsAdministrator => (.Shield, "Ctrl+Enter"), .ShowInExplorer => (.FolderOpen, "Ctrl+Shift+F"), .SetHotkey | .ClearHotkey => (.Keyboard, ""), .SetAlias | .ClearAlias => (.Pencil, "") }
+            let (icon, keys): (Icon, str) = match a { .Open => (.ExternalLink, "Enter"), .OpenInThreads => (.Send, "Ctrl+Enter"), .RunAsAdministrator => (.Shield, "Ctrl+Enter"), .ShowInExplorer => (.FolderOpen, "Ctrl+Shift+F"), .SetHotkey | .ClearHotkey => (.Keyboard, ""), .SetAlias | .ClearAlias => (.Pencil, "") }
             items.push(MenuItem { icon, label: a.label(), keys: move keys, group: a == .SetHotkey })
         }
         .Clipboard => {
@@ -706,7 +774,28 @@ fn menu_of(l: Launcher) -> Vec<MenuItem> {
         }
         .Files => for a in file_actions() { items.push(MenuItem { icon: match a { .Open => .ExternalLink, .ShowInExplorer => .FolderOpen, .CopyPath => .Copy }, label: a.label(), keys: a.shortcut() }) }
         .Settings => for a in l.actions_of_setting() {
-            items.push(MenuItem { icon: match a { .ChangeShortcut => .Keyboard, .ResetShortcut | .CheckNow => .RefreshCw, .SearchWith(_) => .Globe, .TurnUpdatesOn | .TurnUpdatesOff => .Bell, .OpenDownload => .ExternalLink, .RecordAgain => .ClipboardList }, label: a.label() })
+            items.push(MenuItem { icon: match a { .ChangeShortcut => .Keyboard, .ResetShortcut | .CheckNow => .RefreshCw, .SearchWith(_) => .Globe, .TurnUpdatesOn | .TurnUpdatesOff => .Bell, .Install => .Download, .OpenDownload => .ExternalLink, .RecordAgain => .ClipboardList, .TurnOn(f) | .TurnOff(f) => feature_icon(f) }, label: a.label() })
+        }
+        .Threads => {}
+        .Compose => for a in l.thread_actions() {
+            let (icon, label, keys): (Icon, str, str) = match a {
+                .Start => (.Send, "Start", "Enter")
+                .StartAndOpen => (.ExternalLink, "Start and Open in T3", "Ctrl+Enter")
+                .Worktree => (.GitBranch, if l.worktree { "Run in the Project Folder" } else { "Run in a New Worktree" }, "")
+                .ChangeProject => (.Folder, "Change Project", "")
+                .RemoveImage => (.Trash2, "Remove the Screenshot", "")
+            }
+            items.push(MenuItem { icon, label: move label, keys: move keys, group: a == .Worktree })
+        }
+        .Time => for a in time_actions() {
+            let (icon, label, keys): (Icon, str, str) = match a {
+                .StartOrStop => (if l.time_verb() == "Stop" { .Square } else { .Play }, l.time_verb(), "Enter")
+                .Correct => (.Pencil, "Correct Today’s Times", "Ctrl+E")
+                .CopyWeek => (.Copy, "Copy This Week", "Ctrl+C")
+                .CopyLastWeek => (.Copy, "Copy Last Week", "")
+                .Forget => (.Trash2, if l.confirming == .ForgetProject { "Confirm: Delete All Its Time" } else { "Delete Project and Its Time" }, "")
+            }
+            items.push(MenuItem { icon, label: move label, keys: move keys, red: a == .Forget, group: a == .Correct || a == .Forget })
         }
         .Snippets => for a in snippet_actions() {
             let label = if a == .Delete && l.confirming == .DeleteSnippet { "Confirm: Delete" } else { a.label() }

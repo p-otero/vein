@@ -7,6 +7,9 @@ const TRAY_MESSAGE: u32 = 0x8001u32
 /// A worker left something to read.
 const NEWS_MESSAGE: u32 = 0x8002u32
 
+/// The PC was locked or unlocked.
+const SESSION_MESSAGE: u32 = 0x2B1u32
+
 const CLASS_NAME: str = "VeinWindow"
 
 /// Windows calls this function directly for some messages. The ones the launcher needs go to the
@@ -20,7 +23,7 @@ fn on_window_message(h: u64, m: u32, w: u64, l: i64) -> i64 needs { Win, Mem, Ui
     if m == 0x83u32 && w != 0u64 { return 0i64 }
     if m == 0x20u32 && (l & 65535i64) == 1i64 { return 1i64 }
     if m == 0x0Fu32 { let _ = Win.validate(h, 0u64) }
-    let relayed = m == 0x0Fu32 || m == 0x10u32 || m == 0x06u32 || m == 0x2E0u32 || m == 0x16u32 || m == 0x31Du32
+    let relayed = m == 0x0Fu32 || m == 0x10u32 || m == 0x06u32 || m == 0x2E0u32 || m == 0x11u32 || m == 0x16u32 || m == 0x31Du32 || m == 0x218u32 || m == SESSION_MESSAGE
     if relayed || m >= 0xC000u32 || m == TRAY_MESSAGE {
         // The messages with a name of their own have no fixed number, so it goes with them.
         if m >= 0xC000u32 { let _ = Win.post(h, RELAYED + 0x3FFu32, m.to_u64(), l) } else { let _ = Win.post(h, RELAYED + (m & 0x3FFu32), w, l) }
@@ -101,6 +104,17 @@ pub fn claim_instance(suffix: str) -> u64 needs { Win } {
     e
 }
 
+/// Wait for the version that is being replaced to end.
+pub fn await_instance(suffix: str) needs { Win } {
+    for _ in 0u64..150u64 {
+        let m = Win.mutex(0u64, 0i32, wide(instance_name(suffix, "Mutex")).view_of())
+        let exists = Win.last_error() == 183u32
+        let _ = Win.close_handle(m)
+        if !exists { return }
+        Win.pause(100u32)
+    }
+}
+
 // ---- Starting with Windows ----
 
 const RUN_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
@@ -114,24 +128,33 @@ pub fn program_path() -> str needs { Win } {
 
 fn startup_command() -> str needs { Win } { "\"${program_path()}\" --startup" }
 
-pub fn starts_with_windows() -> bool needs { Win } {
+pub fn starts_with_windows() -> bool needs { Win } { registry_text(RUN_KEY, RUN_NAME) == startup_command() }
+
+/// A text of the user in the registry, or nothing.
+fn registry_text(path: str, name: str) -> str needs { Win } {
     let key: [u64; 1] = [0u64]
-    if Win.open_key(-2147483647i64, wide(RUN_KEY).view_of(), 0u32, 0x20019u32, mut key) != 0i32 { return false }
+    if Win.open_key(-2147483647i64, wide(path).view_of(), 0u32, 0x20019u32, mut key) != 0i32 { return "" }
     let data: Vec<u16> = Vec.filled(4096u64, 0u16)
     let n: [u32; 1] = [8190u32]
     let kind: [u32; 1] = [0u32]
-    let read = Win.read_value(key[0], wide(RUN_NAME).view_of(), 0u64, mut kind, mut data.view_of_mut(), mut n)
+    let read = Win.read_value(key[0], wide(name).view_of(), 0u64, mut kind, mut data.view_of_mut(), mut n)
     let _ = Win.close_key(key[0])
-    read == 0i32 && narrow(data.view_of()) == startup_command()
+    if read == 0i32 { narrow(data.view_of()) } else { "" }
+}
+
+fn set_registry_text(path: str, name: str, value: str) needs { Win } {
+    let key: [u64; 1] = [0u64]
+    if Win.open_key(-2147483647i64, wide(path).view_of(), 0u32, 2u32, mut key) != 0i32 { return }
+    let data = wide(value)
+    let _ = Win.write_value(key[0], wide(name).view_of(), 0u32, 1u32, data.view_of(), data.len().to_u32() * 2u32)
+    let _ = Win.close_key(key[0])
 }
 
 pub fn start_with_windows(on: bool) needs { Win } {
+    if on { set_registry_text(RUN_KEY, RUN_NAME, startup_command()); return }
     let key: [u64; 1] = [0u64]
     if Win.open_key(-2147483647i64, wide(RUN_KEY).view_of(), 0u32, 2u32, mut key) != 0i32 { return }
-    if on {
-        let data = wide(startup_command())
-        let _ = Win.write_value(key[0], wide(RUN_NAME).view_of(), 0u32, 1u32, data.view_of(), data.len().to_u32() * 2u32)
-    } else { let _ = Win.drop_value(key[0], wide(RUN_NAME).view_of()) }
+    let _ = Win.drop_value(key[0], wide(RUN_NAME).view_of())
     let _ = Win.close_key(key[0])
 }
 

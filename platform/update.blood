@@ -1,0 +1,197 @@
+/// New versions: whether there is one, bringing it, and changing to it.
+///
+/// It comes from the releases on GitHub with a file that has its SHA-256, and replaces the program
+/// once it has all arrived and is right. Windows lets a program that is running change its name,
+/// so the old one steps aside and is deleted by the new one.
+namespace vein
+
+pub shareable extern service Web {
+    fn open(@ptr agent: [u16], access: u32, proxy: u64, bypass: u64, flags: u32) -> u64 = "WinHttpOpen";
+    fn timeouts(h: u64, a: i32, b: i32, c: i32, d: i32) -> i32 = "WinHttpSetTimeouts";
+    fn connect(h: u64, @ptr host: [u16], port: u32, zero: u32) -> u64 = "WinHttpConnect";
+    fn request(h: u64, @ptr verb: [u16], @ptr path: [u16], version: u64, referrer: u64, accept: u64, flags: u32) -> u64 = "WinHttpOpenRequest";
+    fn option(h: u64, which: u32, @ptr value: [u32], size: u32) -> i32 = "WinHttpSetOption";
+    fn send(h: u64, headers: u64, a: u32, body: u64, b: u32, c: u32, context: u64) -> i32 = "WinHttpSendRequest";
+    fn receive(h: u64, zero: u64) -> i32 = "WinHttpReceiveResponse";
+    fn header(h: u64, which: u32, name: u64, @ptr mut to: [u16], @ptr mut size: [u32], index: u64) -> i32 = "WinHttpQueryHeaders";
+    fn read(h: u64, @ptr mut to: [u8], n: u32, @ptr mut got: [u32]) -> i32 = "WinHttpReadData";
+    fn close(h: u64) -> i32 = "WinHttpCloseHandle";
+}
+
+/// The version of the latest release, or why it is not known.
+fn latest_version() -> (str, str) needs { Win, Web } {
+    // This address redirects to the page of the latest release, whose last part is its tag.
+    let (place, error) = redirect_target("github.com", "/p-otero/vein/releases/latest")
+    if error.len() > 0u64 { return ("", error) }
+    version_in(place)
+}
+
+fn version_in(place: str) -> (str, str) {
+    let tag = file_name(place.replace("/", "\\"))
+    if place.contains("/releases/tag/") { if release_version(tag) is .Some(v) { return (v, "") } }
+    ("", "There is no published version")
+}
+
+fn failure(what: str) -> str needs { Win } { "$what failed: error ${Win.last_error()}" }
+
+/// Where an address redirects to. Downloads nothing and follows nothing.
+fn redirect_target(host: str, path: str) -> (str, str) needs { Win, Web } {
+    let session = Web.open(wide("Vein").view_of(), 4u32, 0u64, 0u64, 0u32)
+    if session == 0u64 { return ("", failure("WinHttpOpen")) }
+    let _ = Web.timeouts(session, 10000i32, 10000i32, 10000i32, 10000i32)
+    let link = Web.connect(session, wide(host).view_of(), 443u32, 0u32)
+    let ask = if link == 0u64 { 0u64 } else { Web.request(link, wide("HEAD").view_of(), wide(path).view_of(), 0u64, 0u64, 0u64, 0x800000u32) }
+    let out = if ask == 0u64 { ("", failure("WinHttpOpenRequest")) } else { location_of(ask) }
+    if ask != 0u64 { let _ = Web.close(ask) }
+    if link != 0u64 { let _ = Web.close(link) }
+    let _ = Web.close(session)
+    out
+}
+
+fn location_of(ask: u64) -> (str, str) needs { Win, Web } {
+    // Redirects are not followed.
+    if Web.option(ask, 63u32, [2u32], 4u32) == 0i32 { return ("", failure("WinHttpSetOption")) }
+    if Web.send(ask, 0u64, 0u32, 0u64, 0u32, 0u32, 0u64) == 0i32 { return ("", failure("WinHttpSendRequest")) }
+    if Web.receive(ask, 0u64) == 0i32 { return ("", failure("WinHttpReceiveResponse")) }
+    let status: [u16; 2] = [0u16, 0u16]
+    let size: [u32; 1] = [4u32]
+    if Web.header(ask, 0x20000013u32, 0u64, mut status, mut size, 0u64) == 0i32 { return ("", failure("WinHttpQueryHeaders")) }
+    if status[0] < 300u16 || status[0] >= 400u16 { return ("", "The server answered ${status[0]}") }
+    let place: Vec<u16> = Vec.filled(1024u64, 0u16)
+    size[0] = 2048u32
+    if Web.header(ask, 33u32, 0u64, mut place.view_of_mut(), mut size, 0u64) == 0i32 { return ("", failure("WinHttpQueryHeaders")) }
+    (narrow(place.view_of()), "")
+}
+
+/// The largest program that is accepted.
+const LARGEST: u64 = 67108864u64
+
+/// Bring a file from GitHub, following its redirects. Returns its bytes, or why not.
+fn download(k: Lanes, path: str, limit: u64, telling: bool) -> (Vec<u8>, str) needs { Win, Web } {
+    let session = Web.open(wide("Vein").view_of(), 4u32, 0u64, 0u64, 0u32)
+    if session == 0u64 { return ([], failure("WinHttpOpen")) }
+    let _ = Web.timeouts(session, 10000i32, 10000i32, 15000i32, 15000i32)
+    let link = Web.connect(session, wide("github.com").view_of(), 443u32, 0u32)
+    let ask = if link == 0u64 { 0u64 } else { Web.request(link, wide("GET").view_of(), wide(path).view_of(), 0u64, 0u64, 0u64, 0x800000u32) }
+    let bytes: Vec<u8> = []
+    let error = if ask == 0u64 { failure("WinHttpOpenRequest") } else { receive_file(k, ask, mut bytes, limit, telling) }
+    if ask != 0u64 { let _ = Web.close(ask) }
+    if link != 0u64 { let _ = Web.close(link) }
+    let _ = Web.close(session)
+    (bytes, error)
+}
+
+fn receive_file(k: Lanes, ask: u64, mut bytes: Vec<u8>, limit: u64, telling: bool) -> str needs { Win, Web } {
+    if Web.send(ask, 0u64, 0u32, 0u64, 0u32, 0u32, 0u64) == 0i32 { return failure("WinHttpSendRequest") }
+    if Web.receive(ask, 0u64) == 0i32 { return failure("WinHttpReceiveResponse") }
+    let status = answer_number(ask, 19u32)
+    if status != 200u64 { return "the server answered $status" }
+    let whole = answer_number(ask, 5u32)
+    if whole > limit { return "the file is too large" }
+    let part: Vec<u8> = Vec.filled(65536u64, 0u8)
+    let got: [u32; 1] = [0u32]
+    let told: u64 = 0u64
+    loop {
+        if Web.read(ask, mut part.view_of_mut(), 65536u32, mut got) == 0i32 { return failure("WinHttpReadData") }
+        if got[0] == 0u32 { break }
+        for i in 0u64..got[0].to_u64() { bytes.push(part[i]) }
+        if bytes.len() > limit { return "the file is too large" }
+        let percent = if whole == 0u64 { 0u64 } else { std.num.min(bytes.len() * 100u64 / whole, 100u64) }
+        if telling && percent > told { told = percent; k.tell(.Progress(percent)) }
+    }
+    if whole != 0u64 && bytes.len() != whole { return "the download was cut" }
+    ""
+}
+
+/// A header with a number, or zero.
+fn answer_number(ask: u64, which: u32) -> u64 needs { Web } {
+    let value: [u16; 2] = [0u16, 0u16]
+    let size: [u32; 1] = [4u32]
+    if Web.header(ask, 0x20000000u32 | which, 0u64, mut value, mut size, 0u64) == 0i32 { 0u64 } else { value[0].to_u64() | (value[1].to_u64() << 16u32) }
+}
+
+fn sha256_text(bytes: [u8]) -> str {
+    let h = std.crypto.Sha256.new()
+    std.crypto.Sha256.update(mut h, bytes)
+    let out = std.text.Builder.new()
+    for b in std.crypto.Sha256.finish(mut h) { out.push_hex(b.to_u64(), 2u64, .Lower) }
+    out.finish()
+}
+
+/// Whether some bytes are a program and the one that `sum`, the text of a `.sha256` file, names.
+fn is_the_program(bytes: [u8], sum: str) -> bool {
+    bytes.len() > 2u64 && bytes[0u64] == 77u8 && bytes[1u64] == 90u8 && sum.len() >= 64u64 && std.text.ascii_lower_str(cut(sum, 0u64, sum.floor_char_boundary(64u64))) == sha256_text(bytes)
+}
+
+fn beside(name: str) -> str needs { Win } { "${folder_of(program_path())}\\$name" }
+
+/// Leave a new version next to the program. Returns why not, or nothing.
+pub fn fetch_update(k: Lanes, version: str) -> str needs { std.sys.Fs, Win, Web } {
+    let path = "/p-otero/vein/releases/download/v$version/vein.exe"
+    let (sum, trouble) = download(k, "$path.sha256", 4096u64, false)
+    if trouble.len() > 0u64 { return trouble }
+    let (program, problem) = download(k, path, LARGEST, true)
+    if problem.len() > 0u64 { return problem }
+    if !is_the_program(program.view_of(), std.text.from_utf8_lossy(sum.view_of())) { return "the download is damaged" }
+    try { std.sys.Fs.write(beside("vein.new.exe"), program)?; "" } catch { _ => "the folder of Vein cannot be written" }
+}
+
+/// Put the new version in the place of this program, which keeps running. Returns why not.
+pub fn replace_program() -> str needs { std.sys.Fs, Win } {
+    let program = program_path()
+    let old = beside("vein.old.exe")
+    let new = beside("vein.new.exe")
+    let _ = try std.sys.Fs.remove(old)
+    if !renamed(program, old) { return "Windows does not let the program change" }
+    if renamed(new, program) { return "" }
+    let _ = renamed(old, program)
+    "Windows does not let the new version in"
+}
+
+/// An antivirus may still be looking at a file that has just been written.
+fn renamed(from: str, to: str) -> bool needs { std.sys.Fs, Win } {
+    for _ in 0u64..20u64 {
+        if (try std.sys.Fs.rename(from, to)) is .Ok(_) { return true }
+        Win.pause(100u32)
+    }
+    false
+}
+
+/// Start the program that is now in this place. It waits for this one to end.
+pub fn start_updated(path: str, hidden: bool) -> bool needs { Win, Ocr } {
+    let startup: [u64; 13] = [104u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let line = wide("\"$path\" $UPDATED_ARGUMENT${if hidden { " --startup" } else { "" }}")
+    let made: [u64; 3] = [0u64, 0u64, 0u64]
+    if Ocr.spawn(0u64, mut line.view_of_mut(), 0u64, 0u64, 0i32, 0u32, 0u64, 0u64, startup, mut made) == 0i32 { return false }
+    // It may bring its window to the front, as this one could.
+    let _ = Win.allow_foreground(4294967295u32)
+    let _ = Win.close_handle(made[0])
+    let _ = Win.close_handle(made[1])
+    true
+}
+
+pub const UPDATED_ARGUMENT: str = "--updated"
+const UNINSTALL_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{A9E4C217-5D83-4F0B-9A61-3C8E2F41B705}_is1"
+
+/// The first thing after an update: throw away the old program, and tell Windows the version that
+/// its list of applications has to show.
+pub fn after_update() needs { std.sys.Fs, Win } {
+    let old = beside("vein.old.exe")
+    for _ in 0u64..20u64 { if (try std.sys.Fs.remove(old)) is .Ok(_) { break }; Win.pause(50u32) }
+    let here = std.text.lower("${folder_of(program_path())}\\")
+    if std.text.lower(registry_text(UNINSTALL_KEY, "InstallLocation")) == here { set_registry_text(UNINSTALL_KEY, "DisplayVersion", VERSION) }
+}
+
+test "update: the version is the tag of the release page" {
+    assert version_in("https://github.com/a/b/releases/tag/v0.3.0").0 == "0.3.0"
+    assert version_in("https://github.com/a/b/releases/").1.len() > 0u64
+    assert version_in("https://github.com/a/b/releases/tag/nightly").1.len() > 0u64
+}
+
+test "update: only the program that was published is accepted" {
+    let bytes: [u8] = "MZ program"
+    let sum = "${sha256_text(bytes)}  vein.exe\n"
+    assert sha256_text("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert is_the_program(bytes, sum) && is_the_program(bytes, std.text.upper(sum))
+    assert !is_the_program("MZ other", sum) && !is_the_program(bytes, "abc") && !is_the_program("abc", sha256_text("abc"))
+}

@@ -60,10 +60,10 @@ const MIN_NOTE_WIDTH: i32 = 320i32
 pub fn Screen.scaled(s: Screen, n: i32) -> i32 { n * s.percent / 100i32 }
 
 /// The buttons under the selection. The first five are the tools.
-@derive(Copy, Eq) pub enum Tap { Arrow, Box, Pen, Text, Redact, Note, Undo, Cancel, Copy }
-pub const TAPS: [Tap; 9] = [.Arrow, .Box, .Pen, .Text, .Redact, .Note, .Undo, .Cancel, .Copy]
+@derive(Copy, Eq) pub enum Tap { Arrow, Box, Pen, Text, Redact, Note, Undo, Cancel, Send, Copy }
+const TAPS: [Tap; 10] = [.Arrow, .Box, .Pen, .Text, .Redact, .Note, .Undo, .Cancel, .Send, .Copy]
 fn Tap.hint(t: Tap) -> str {
-    match t { .Arrow => "Arrow · A", .Box => "Box · R", .Pen => "Pen · P", .Text => "Text · T", .Redact => "Hide · X", .Note => "Note below the picture · N", .Undo => "Undo · Ctrl+Z", .Cancel => "Cancel · Esc", .Copy => "Copy · Enter" }
+    match t { .Arrow => "Arrow · A", .Box => "Box · R", .Pen => "Pen · P", .Text => "Text · T", .Redact => "Hide · X", .Note => "Note below the picture · N", .Undo => "Undo · Ctrl+Z", .Cancel => "Cancel · Esc", .Send => "Start a T3 thread with it · S", .Copy => "Copy · Enter" }
 }
 
 /// Something drawn on the capture: from one place to another, or a trace, or a text.
@@ -76,17 +76,20 @@ fn Stroke.is_click(s: Stroke) -> bool {
 }
 
 /// What to do after an event.
-@derive(Copy, Eq) pub enum Step { Continue, Cancel, Finish }
+@derive(Copy, Eq) pub enum Step { Continue, Cancel, Finish, Send }
 
 /// Where the buttons go, and the text next to them.
-pub struct Toolbar { area: Zone, hint: Option<Zone>, text: str, screen: Screen }
+pub struct Toolbar { area: Zone, hint: Option<Zone>, text: str, screen: Screen, taps: Vec<Tap> }
 pub fn Toolbar.button(t: Toolbar, i: u64) -> Zone {
     let size = t.screen.scaled(BUTTON)
     let padding = t.screen.scaled(BAR_PADDING)
-    sized(t.area.left + padding + size * i.to_i32(), t.area.top + padding, size, size)
+    // The one that sends has a word, and takes the room of two.
+    let n = i.to_i32()
+    for j in 0u64..i { if t.taps[j] == .Send { n += 1i32 } }
+    sized(t.area.left + padding + size * n, t.area.top + padding, if t.taps[i] == .Send { size * 2i32 } else { size }, size)
 }
 fn Toolbar.at(t: Toolbar, p: Spot) -> Option<Tap> {
-    for i in 0u64..TAPS.len() { if t.button(i).holds(p) { return .Some(TAPS[i]) } }
+    for i in 0u64..t.taps.len() { if t.button(i).holds(p) { return .Some(t.taps[i]) } }
     .None
 }
 
@@ -162,6 +165,8 @@ pub struct Session {
     pointed: Option<Zone> = .None
     /// Offer the tools instead of finishing with the selection.
     annotate: bool
+    /// Whether the picture can go to a thread of T3 Code.
+    sends: bool = false
     selection: Option<Zone> = .None
     selecting: Option<Spot> = .None
     tool: Tap = .Arrow
@@ -236,7 +241,7 @@ pub fn Session.toolbar(s: Session) -> Option<Toolbar> {
     let m = s.screen()
     let gap = m.scaled(SPACE)
     let padding = m.scaled(BAR_PADDING)
-    let width = m.scaled(BUTTON) * TAPS.len().to_i32() + padding * 2i32
+    let width = m.scaled(BUTTON) * (if s.sends { 11i32 } else { 9i32 }) + padding * 2i32
     let height = m.scaled(BUTTON) + padding * 2i32
     let tag = m.scaled(TAG_HEIGHT)
     let left = std.num.max(std.num.min(selection.right - width, m.area.right - gap - width), m.area.left + gap)
@@ -256,7 +261,9 @@ pub fn Session.toolbar(s: Session) -> Option<Toolbar> {
         let w = tag_width(text, m)
         hint = .Some(sized(left + (width - w) / 2i32, if top == below { top + height + gap / 2i32 } else { top - gap / 2i32 - tag }, w, tag))
     }
-    .Some(Toolbar { area: sized(left, top, width, height), hint, text, screen: m })
+    let taps: Vec<Tap> = []
+    for tap in TAPS { if tap != .Send || s.sends { taps.push(tap) } }
+    .Some(Toolbar { area: sized(left, top, width, height), hint, text, screen: m, taps: move taps })
 }
 
 /// The size of the selection, written over its corner while it is made.
@@ -409,6 +416,7 @@ pub fn Session.type_character(mut s: Session, c: u32) -> Step {
         116u32 => s.click(.Text)
         120u32 => s.click(.Redact)
         110u32 => s.click(.Note)
+        115u32 => s.click(.Send)
         _ => .Continue
     }
 }
@@ -438,6 +446,7 @@ fn Session.click(mut s: Session, tap: Tap) -> Step {
         .Undo => if s.shapes.len() > 0u64 { let _ = try s.shapes.pop() }
         .Cancel => return .Cancel
         .Copy => return s.confirm()
+        .Send => return if s.sends && s.confirm() == .Finish { .Send } else { .Continue }
         tool => s.tool = tool
     }
     .Continue
@@ -508,6 +517,11 @@ test "session: shapes, texts, undo and the note" {
     assert s.under() is .Some(n) && n.lines[0u64] == "nota" && n.width == 400i32
     let _ = s.type_character(27u32)
     assert s.under() is .None
+    // Only with T3 Code does it have the button that sends.
+    assert s.type_character(115u32) == .Continue
+    s.sends = true
+    assert s.toolbar() is .Some(bar) && bar.at(spot(bar.button(8u64).right - 1i32, bar.area.top + 10i32)) is .Some(.Send) && bar.button(9u64).right + 4i32 == bar.area.right
+    assert s.type_character(115u32) == .Send
     assert s.type_character(13u32) == .Finish
 }
 

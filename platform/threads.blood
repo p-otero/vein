@@ -1,0 +1,113 @@
+/// T3 Code on this PC: its projects, read from its database, and its command to start threads.
+namespace vein
+
+/// How long its command may take, in ms.
+const THREAD_LIMIT: u32 = 90000u32
+const SHOTS_KEPT: i64 = 30i64 * DAY
+
+pub fn thread_command(home: str) -> str { "$home\\.t3\\bin\\t3.cmd" }
+
+/// Its projects, the last used first, and the threads that ask something. The database belongs
+/// to T3 Code, so it is only read and closed at once.
+pub fn read_threads(home: str) -> (Vec<Project>, Vec<Waiting>) needs { Sql } {
+    let projects: Vec<Project> = []
+    let waiting: Vec<Waiting> = []
+    let db = try { Database.open_read("$home\\.t3\\userdata\\statev2.sqlite")? } catch { _ => return (projects, waiting) }
+    try {
+        let rows = db.query("SELECT p.project_id, p.title, p.workspace_root, (SELECT MAX(t.updated_at) FROM orchestration_v2_projection_threads t WHERE t.project_id = p.project_id) used FROM projection_projects p WHERE p.deleted_at IS NULL AND p.archived_at IS NULL ORDER BY used DESC", [])?
+        for r in 0u64..rows.len() { projects.push(Project { id: cell_text(rows, r, 0u64), title: cell_text(rows, r, 1u64), folder: cell_text(rows, r, 2u64) }) }
+        let asked = db.query("SELECT t.thread_id, t.title, p.title, CAST(strftime('%s', MIN(r.created_at)) AS INTEGER) * 1000 FROM orchestration_v2_projection_runtime_requests r JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id JOIN projection_projects p ON p.project_id = t.project_id WHERE r.status = 'pending' AND t.deleted_at IS NULL AND t.archived_at IS NULL GROUP BY t.thread_id ORDER BY 4 DESC LIMIT 5", [])?
+        for r in 0u64..asked.len() { waiting.push(Waiting { thread: cell_text(asked, r, 0u64), title: cell_text(asked, r, 1u64), project: cell_text(asked, r, 2u64), since: cell_int(asked, r, 3u64) }) }
+    } catch { _ => {} }
+    db.close()
+    (projects, waiting)
+}
+
+/// Whether a text can go in a command or in an address as it is.
+fn is_plain(id: str) -> bool {
+    for i in 0u64..id.len() { let b = id.byte(i); if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != ':' && b != '.' { return false } }
+    id.len() > 0u64
+}
+
+/// Start a thread. Returns its address, or why T3 Code did not start it.
+pub fn start_thread_in(home: str, job: NewThread) -> (str, str) needs { Win, Ocr, Desk } {
+    if !is_plain(job.project) { return ("", "The project has a strange identifier") }
+    let line = "\"${environment("SystemRoot")}\\System32\\cmd.exe\" /d /s /c \"\"${thread_command(home)}\" thread start ${job.project} - --json${if job.worktree { " --worktree HEAD" } else { "" }}\""
+    let command = Helper {}
+    if !command.spawn(line, true) { return ("", failure("CreateProcess")) }
+    let message = if job.image.len() > 0u64 { "${job.message}\n\nScreenshot: ${job.image}" } else { job.message.clone() }
+    let _ = send_all(command.input, message)
+    // The end of the message is the end of its input.
+    let _ = Win.close_handle(command.input)
+    command.input = 0u64
+    let (said, ended) = command.hear_all(THREAD_LIMIT)
+    command.leave()
+    if json_text(said, "threadId") is .Some(id) { return (thread_address(home_environment(said), id), "") }
+    if !ended { return ("", "it did not answer") }
+    ("", last_line(said))
+}
+
+/// The value of a key in what the command says, whatever else it says. It is only used for
+/// identifiers, which have nothing escaped.
+fn json_text(said: str, key: str) -> Option<str> {
+    let name = "\"$key\""
+    let at = said.find(name) ?? return .None
+    let i = at + name.len()
+    while i < said.len() && (said.byte(i) == ':' || said.byte(i) == ' ') { i += 1u64 }
+    if i >= said.len() || said.byte(i) != '"' { return .None }
+    let from = i + 1u64
+    i = from
+    while i < said.len() && said.byte(i) != '"' { i += 1u64 }
+    if i > from && i < said.len() { .Some(cut(said, from, i)) } else { .None }
+}
+
+fn last_line(said: str) -> str {
+    let last = ""
+    for line in said.split("\n") { let l = line.trim(); if l.len() > 0u64 { last = move l } }
+    if last.len() == 0u64 { "it ended without an answer" } else { last }
+}
+
+/// The part of `t3code://threads/<environment>/<thread>` that names this PC, when it is there.
+fn home_environment(said: str) -> str {
+    let mark = "threads/"
+    let at = said.find(mark) ?? return ""
+    let from = at + mark.len()
+    let i = from
+    while i < said.len() && said.byte(i) != '/' && said.byte(i) != '"' { i += 1u64 }
+    let found = cut(said, from, i)
+    if i < said.len() && said.byte(i) == '/' && is_plain(found) { found } else { "" }
+}
+
+/// The address that opens a thread in T3 Code.
+fn thread_address(environment: str, thread: str) -> str { if environment.len() == 0u64 { "" } else { "t3code://threads/$environment/${encoded(thread)}" } }
+
+/// The same for a thread of the list.
+pub fn address_of_thread(home: str, thread: str) -> str needs { std.sys.Fs } {
+    try { let id = std.sys.Fs.read_text("$home\\.t3\\userdata\\environment-id")?.trim(); if is_plain(id) { thread_address(id, thread) } else { "" } } catch { _ => "" }
+}
+
+/// Keep a capture where T3 Code can read it, and throw away the ones that are too old.
+pub fn keep_shot(k: Lanes, move dib: Vec<u8>, path: str, m: Moment) needs { std.sys.Fs, Win } {
+    let folder = folder_of(path)
+    try {
+        let img = dib_pixels(dib.view_of())?
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write(path, image.png_encode(img)?)?
+        k.tell(.Attached(path.clone(), .Image(reduced(img, 440u32, 260u32))))
+    } catch { _ => { k.tell(.Attached(path.clone(), .Failed("The capture could not be saved"))); return } }
+    let oldest = shot_name(Moment { now: m.now - SHOTS_KEPT, offset: m.offset })
+    try { for one in std.sys.Fs.list(folder)? { if is_old_shot(one.name, oldest) { let _ = try std.sys.Fs.remove("$folder\\${one.name}") } } } catch { _ => {} }
+}
+
+/// Its name has the date, so the order of the names is the order in time.
+pub fn shot_name(m: Moment) -> str { "Vein ${m.file_stamp()}.png" }
+fn is_old_shot(name: str, oldest: str) -> bool { name.len() == oldest.len() && name.starts_with("Vein 2") && name.ends_with(".png") && name < oldest }
+
+test "threads: what the command of T3 Code answers" {
+    let said = "(node) warning\n{\"threadId\": \"thread:ab-1\",\n \"link\":\"t3code://threads/env-9/thread%3Aab-1\"}"
+    assert (json_text(said, "threadId") ?? "") == "thread:ab-1" && home_environment(said) == "env-9"
+    assert thread_address("env-9", "thread:ab-1") == "t3code://threads/env-9/thread%3Aab-1"
+    assert json_text("{\"threadId\":null}", "threadId") is .None && last_line("a\r\n No running server \r\n\r\n") == "No running server"
+    assert is_plain("0f-a_b:c") && !is_plain("a b") && !is_plain("a&b") && !is_plain("")
+    assert is_old_shot("Vein 2026-11-01 10.00.00.png", "Vein 2026-11-02 09.00.00.png") && !is_old_shot("otro.png", "Vein 2026-11-02 09.00.00.png")
+}

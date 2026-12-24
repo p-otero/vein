@@ -279,17 +279,26 @@ fn Sheet.tag(mut c: Sheet, z: Zone, text: str) needs { Win } {
     c.letters(m, at, 0xFAFAFAu32)
 }
 
-fn Sheet.buttons(mut c: Sheet, s: Session, bar: Toolbar) {
+fn Sheet.buttons(mut c: Sheet, s: Session, bar: Toolbar) needs { Win } {
     let r = bar.area.height() / 2i32
     c.box(bar.area, r, 0x171717u32)
     c.ring(bar.area, r, 1i32, 0x3C3C3Cu32)
-    for i in 0u64..TAPS.len() {
-        let tap = TAPS[i]
+    for i in 0u64..bar.taps.len() {
+        let tap = bar.taps[i]
         let z = bar.button(i)
+        if tap == .Send {
+            let pill = z.grown(-2i32)
+            let on = if s.hover is .Some(h) { h == .Send } else { false }
+            c.box(pill, pill.height() / 2i32, if on { 0xFF6B6Fu32 } else { INK })
+            let m = letters("T3", z.height() * 7i32 / 16i32)
+            let h = m.strength.len().to_i32() / std.num.max(m.width, 1i32)
+            c.letters(m, Spot { x: z.left + z.height() * 17i32 / 16i32, y: z.top + (z.height() - h) / 2i32 }, 0x171717u32)
+            z = sized(z.left + z.height() / 5i32, z.top, z.height(), z.height())
+        }
         let selected = if tap == .Note { s.writes_note() } else { tap == s.tool && !s.writes_note() }
         let hovered = if s.hover is .Some(h) { h == tap } else { false }
-        let ink = if selected { 0x171717u32 } else if tap == .Undo && s.shapes.len() == 0u64 { 0x3C3C3Cu32 } else if tap == .Copy || hovered { 0xFAFAFAu32 } else { 0xB1B1B1u32 }
-        if selected { c.box(z.grown(-1i32), z.height() / 2i32 - 1i32, 0xE5E5E5u32) } else if hovered { c.box(z.grown(-1i32), z.height() / 2i32 - 1i32, 0x262626u32) }
+        let ink = if selected || tap == .Send { 0x171717u32 } else if tap == .Undo && s.shapes.len() == 0u64 { 0x3C3C3Cu32 } else if tap == .Copy || hovered { 0xFAFAFAu32 } else { 0xB1B1B1u32 }
+        if selected { c.box(z.grown(-1i32), z.height() / 2i32 - 1i32, 0xE5E5E5u32) } else if hovered && tap != .Send { c.box(z.grown(-1i32), z.height() / 2i32 - 1i32, 0x262626u32) }
         // Half the button, centred.
         let unit = z.width().to_i64() * FINE / 2i64
         let before: (i64, i64) = (-1i64, -1i64)
@@ -315,6 +324,7 @@ fn button_lines(t: Tap) -> Vec<(i64, i64)> {
         .Note => [(4i64, 5i64), (20i64, 5i64), (20i64, 17i64), (9i64, 17i64), (4i64, 21i64), (4i64, 5i64), up, (8i64, 9i64), (16i64, 9i64), up, (8i64, 13i64), (13i64, 13i64)]
         .Undo => [(9i64, 14i64), (4i64, 9i64), (9i64, 4i64), up, (4i64, 9i64), (15i64, 9i64), (18i64, 10i64), (20i64, 13i64), (20i64, 16i64), (18i64, 19i64), (15i64, 20i64), (11i64, 20i64)]
         .Cancel => [(6i64, 6i64), (18i64, 18i64), up, (18i64, 6i64), (6i64, 18i64)]
+        .Send => [(22i64, 2i64), (15i64, 22i64), (11i64, 13i64), (2i64, 9i64), (22i64, 2i64), (11i64, 13i64)]
         .Copy => [(4i64, 12i64), (9i64, 17i64), (20i64, 6i64)]
     }
 }

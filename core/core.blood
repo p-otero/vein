@@ -2,15 +2,16 @@
 namespace vein
 
 /// Stable identifier of a built-in command.
-@derive(Copy, Eq) pub enum CommandId { AnnotateArea, CaptureArea, CaptureScroll, CaptureText, ClipboardHistory, RecordScreen, SearchFiles, Settings, Snippets }
+@derive(Copy, Eq) pub enum CommandId { AnnotateArea, CaptureArea, CaptureScroll, CaptureText, ClipboardHistory, NewThread, RecordScreen, SearchFiles, Settings, Snippets, StopTracking, TrackTime, UpdateVein }
 
-@derive(Copy, Eq) pub enum View { Root, Clipboard, Files, Settings, Snippets }
+@derive(Copy, Eq) pub enum View { Root, Clipboard, Files, Settings, Snippets, Threads, Compose, Time }
 @derive(Copy, Eq) pub enum Origin { Root, Hotkey }
 @derive(Copy, Eq) pub enum CaptureKind { Copy, Annotate, Scroll, Text, Record }
-@derive(Copy, Eq) pub enum Target { View(View), Capture(CaptureKind) }
-@derive(Copy, Eq) pub enum RootKind { Application, Command, WebPage }
+@derive(Copy, Eq) pub enum Target { View(View), Capture(CaptureKind), Do }
+@derive(Copy, Eq) pub enum RootKind { Application, Command, WebPage, Project, Thread, Track, Away, Waiting }
 
-pub struct CommandDef { id: CommandId, key: str, name: str, target: Target }
+/// `words` also call it, and the first one is shown when the user gave it no alias.
+pub struct CommandDef { id: CommandId, key: str, name: str, target: Target, words: Vec<str> = [] }
 
 pub fn commands() -> Vec<CommandDef> {
     [
@@ -19,25 +20,30 @@ pub fn commands() -> Vec<CommandDef> {
         CommandDef { id: .CaptureScroll, key: "capture-scroll", name: "Scrolling Screenshot", target: .Capture(.Scroll) }
         CommandDef { id: .CaptureText, key: "capture-text", name: "Copy Text from Screen", target: .Capture(.Text) }
         CommandDef { id: .ClipboardHistory, key: "clipboard-history", name: "Clipboard History", target: .View(.Clipboard) }
+        CommandDef { id: .NewThread, key: "new-thread", name: "New T3 Thread", target: .View(.Threads), words: ["t3"] }
         CommandDef { id: .RecordScreen, key: "record-screen", name: "Record Screen", target: .Capture(.Record) }
         CommandDef { id: .SearchFiles, key: "search-files", name: "Search Files", target: .View(.Files) }
         CommandDef { id: .Settings, key: "settings", name: "Settings", target: .View(.Settings) }
         CommandDef { id: .Snippets, key: "snippets", name: "Snippets", target: .View(.Snippets) }
+        CommandDef { id: .StopTracking, key: "stop-tracking", name: "Stop Tracking", target: .Do, words: ["parar"] }
+        CommandDef { id: .TrackTime, key: "track-time", name: "Track Time", target: .View(.Time), words: ["fichar", "track"] }
+        CommandDef { id: .UpdateVein, key: "update-vein", name: "Update Vein", target: .Do }
     ]
 }
 
 pub fn RootKind.key(k: RootKind) -> str {
-    match k { .Application => "application", .Command => "built-in-command", .WebPage => "web-page" }
+    match k { .Application => "application", .Command => "built-in-command", .WebPage => "web-page", .Project => "project", .Thread => "thread", .Track => "track", .Away => "away", .Waiting => "waiting" }
 }
 
 /// Name under which the global shortcut of an item is registered and stored.
 pub fn hotkey_slot(kind: RootKind, id: str) -> str { "item:${kind.key()}:$id" }
 
-@derive(Copy, Eq) pub enum RootAction { Open, RunAsAdministrator, ShowInExplorer, SetHotkey, ClearHotkey, SetAlias, ClearAlias }
+@derive(Copy, Eq) pub enum RootAction { Open, OpenInThreads, RunAsAdministrator, ShowInExplorer, SetHotkey, ClearHotkey, SetAlias, ClearAlias }
 
 pub fn RootAction.label(a: RootAction) -> str {
     match a {
         .Open => "Open"
+        .OpenInThreads => "Start and Open in T3"
         .RunAsAdministrator => "Run as administrator"
         .ShowInExplorer => "Show in Explorer"
         .SetHotkey => "Configure · Set Hotkey"
@@ -48,13 +54,14 @@ pub fn RootAction.label(a: RootAction) -> str {
 }
 
 pub fn RootAction.shortcut(a: RootAction) -> str {
-    match a { .RunAsAdministrator => "ctrl+enter", .ShowInExplorer => "ctrl+shift+f", _ => "enter" }
+    match a { .RunAsAdministrator | .OpenInThreads => "ctrl+enter", .ShowInExplorer => "ctrl+shift+f", _ => "enter" }
 }
 
 pub fn root_actions(kind: RootKind, has_alias: bool, has_hotkey: bool, admin: bool) -> Vec<RootAction> {
     let actions: Vec<RootAction> = [.Open]
     // It only lasts as long as the query, so there is nothing to configure.
-    if kind == .WebPage { return actions }
+    if kind == .Thread { actions.push(.OpenInThreads) }
+    if kind != .Application && kind != .Command { return actions }
     if kind == .Application && admin { actions.push(.RunAsAdministrator); actions.push(.ShowInExplorer) }
     actions.push(.SetHotkey)
     if has_hotkey { actions.push(.ClearHotkey) }
@@ -403,7 +410,7 @@ fn encoded(text: str) -> str {
 
 // ---- Settings, snippets and files ----
 
-@derive(Copy, Eq) pub enum SettingAction { ChangeShortcut, ResetShortcut, SearchWith(u64), TurnUpdatesOn, TurnUpdatesOff, CheckNow, OpenDownload, RecordAgain }
+@derive(Copy, Eq) pub enum SettingAction { ChangeShortcut, ResetShortcut, SearchWith(u64), TurnUpdatesOn, TurnUpdatesOff, CheckNow, Install, OpenDownload, RecordAgain, TurnOn(Feature), TurnOff(Feature) }
 
 pub fn SettingAction.label(a: SettingAction) -> str {
     match a {
@@ -413,8 +420,11 @@ pub fn SettingAction.label(a: SettingAction) -> str {
         .TurnUpdatesOn => "Turn On"
         .TurnUpdatesOff => "Turn Off"
         .CheckNow => "Check Now"
+        .Install => "Update and Restart"
         .OpenDownload => "Open Download Page"
         .RecordAgain => "Record Again"
+        .TurnOn(_) => "Turn On"
+        .TurnOff(_) => "Turn Off"
     }
 }
 

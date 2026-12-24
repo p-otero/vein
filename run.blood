@@ -2,10 +2,10 @@
 namespace vein
 
 /// Work for each thread, and what they answer.
-pub enum ImageJob { Preview(i64, str), Copy(str, bool), Keep(Copied, str), Captured(Vec<u8>, bool), Scroll(Zone) }
-pub enum AppJob { Discover, Icons(Vec<IconWanted>) }
+pub enum ImageJob { Preview(i64, str), Copy(str, bool), Keep(Copied, str), Captured(Vec<u8>, bool), Scroll(Zone), Attach(Vec<u8>, str, Moment) }
+pub enum AppJob { Discover, Icons(Vec<IconWanted>), Threads, Start(NewThread) }
 pub enum FileJob { Search(str), Release }
-pub enum TextJob { Read(i64, str), Screen(Vec<u8>), CheckUpdate }
+pub enum TextJob { Read(i64, str), Screen(Vec<u8>), CheckUpdate, Install(str) }
 
 pub struct IconWanted { id: str, name: str, target: str, aumid: bool }
 
@@ -25,6 +25,14 @@ pub enum News {
     Files(str, Vec<FileEntry>, str)
     ImageTexts(Vec<(i64, str)>)
     Update(str, str)
+    /// How much of a new version is here, and whether it is all there: empty, or why not.
+    Progress(u64)
+    Installed(str)
+    Threads(Vec<Project>, Vec<Waiting>)
+    /// A thread that was asked for, its address, and why it did not start.
+    Started(NewThread, str, str)
+    /// The capture for a message is saved.
+    Attached(str, Preview)
 }
 
 pub struct Lanes {
@@ -47,6 +55,8 @@ struct Runtime {
     v: Look
     db: Database
     images: str
+    /// Where the captures for the messages go.
+    shots: str
     window: u64 = 0u64
     control: u64
     shown: bool = false
@@ -74,6 +84,12 @@ struct Runtime {
     overlay: Option<Overlay> = .None
     /// The process that is recording the screen.
     film: Helper = Helper {}
+    home: str
+    /// When the PC was locked or went to sleep, and whether it is still locked.
+    left_at: i64 = 0i64
+    locked: bool = false
+    /// Whether Windows tells when the PC is locked, which is only asked for with a project running.
+    told_of_locks: bool = false
     measuring: bool = false
 }
 
@@ -132,7 +148,7 @@ fn Runtime.paste(mut r: Runtime) needs { Win, Uia } {
     if error.len() > 0u64 { r.l.status = "Paste failed: $error. It is on the clipboard" }
 }
 
-fn Runtime.attend(mut r: Runtime, k: Lanes) needs { std.sys.Fs, std.sys.Clock, Sql, Win, Mem, Ocr, Display, Desk, Uia } {
+fn Runtime.attend(mut r: Runtime, k: Lanes) needs { std.sys.Fs, std.sys.Clock, Sql, Win, Mem, Ocr, Display, Desk, Uia, Com } {
     while r.l.asks.len() > 0u64 {
         r.dirty = true
         for a in std.mem.take(mut r.l.asks) {
@@ -142,7 +158,7 @@ fn Runtime.attend(mut r: Runtime, k: Lanes) needs { std.sys.Fs, std.sys.Clock, S
     r.closed = false
 }
 
-fn Runtime.run_ask(mut r: Runtime, k: Lanes, a: Ask) needs { std.sys.Fs, std.sys.Clock, Sql, Win, Mem, Ocr, Display, Desk, Uia } fails { DbError } {
+fn Runtime.run_ask(mut r: Runtime, k: Lanes, a: Ask) needs { std.sys.Fs, std.sys.Clock, Sql, Win, Mem, Ocr, Display, Desk, Uia, Com } fails { DbError } {
     let now = epoch_millis()
     match a {
         .Hide => r.close_window(k)
@@ -212,6 +228,22 @@ fn Runtime.run_ask(mut r: Runtime, k: Lanes, a: Ask) needs { std.sys.Fs, std.sys
         .SearchFiles(query) => { let _ = k.files.try_send(.Search(query.clone())) }
         .ReleaseFiles => { let _ = k.files.try_send(.Release) }
         .CheckUpdate => { let _ = k.texts.try_send(.CheckUpdate) }
+        .Install(version) => { let _ = k.texts.try_send(.Install(version.clone())) }
+        .Restart => r.restart()
+        .FeaturesChanged => r.sync_features()
+        .LoadThreads => { let _ = k.apps.try_send(.Threads) }
+        .StartThread(job) => { let _ = k.apps.try_send(.Start(job.again())) }
+        .OpenThread(id) => r.open_thread(address_of_thread(r.home, id))
+        .Track(project) => { start_time(mut r.db, project, now)?; r.forget_away()?; r.reload_time()? }
+        .StopTracking => { stop_time(mut r.db, now)?; r.forget_away()?; r.reload_time()? }
+        .ReplaceToday(project, times) => { replace_times(mut r.db, project, r.l.time.today(), times)?; r.forget_away()?; r.reload_time()? }
+        .ForgetProject(project) => { forget_project(mut r.db, project)?; r.reload_time()? }
+        .Away(removing) => {
+            let kept = setting(mut r.db, "away")?
+            if removing && away_from_text(kept) is .Some((from, to)) { remove_time(mut r.db, from, to)? }
+            r.forget_away()?
+            r.reload_time()?
+        }
         .Icons(ids) => {
             let wanted: Vec<IconWanted> = []
             for id in ids { if r.l.app_at(id) is .Some(i) { let app: view App = r.l.apps[i]; wanted.push(IconWanted { id: id.clone(), name: app.name.clone(), target: app.target.clone(), aumid: app.aumid }) } }
@@ -224,6 +256,90 @@ fn Runtime.run_ask(mut r: Runtime, k: Lanes, a: Ask) needs { std.sys.Fs, std.sys
             else { r.l.set_preview(id, .Failed("Clipboard item no longer exists")) }
         }
     }
+}
+
+// ---- Time ----
+
+fn Runtime.reload_time(mut r: Runtime) needs { std.sys.Fs, std.sys.Clock, Sql, Win, Com, Display, Uia } fails { DbError } {
+    r.l.time = moment()
+    let found = load_tracking(mut r.db, r.l.time.monday() - 7i64 * DAY)?
+    if away_from_text(setting(mut r.db, "away")?) is .Some((from, to)) { found.away_from = from; found.away_to = to }
+    r.l.set_tracking(move found)
+    if r.l.tracking.running() is .Some(_) && !r.told_of_locks && !r.measuring {
+        r.told_of_locks = true
+        let ask = system_function("wtsapi32.dll", "WTSRegisterSessionNotification")
+        if ask != 0u64 { let _ = Com.set(ask, r.control, 0u32) }
+    }
+}
+
+fn Runtime.forget_away(mut r: Runtime) needs { std.sys.Fs, Sql } fails { DbError } {
+    if r.l.tracking.away_from == 0i64 && setting(mut r.db, "away")?.len() == 0u64 { return }
+    save_setting(mut r.db, "away", "")?
+}
+
+/// `from-to`, as it is stored.
+fn away_from_text(text: str) -> Option<(i64, i64)> {
+    let parts = text.split("-")
+    if parts.len() != 2u64 { return .None }
+    let from = std.num.parse_u64(parts[0u64]) ?? return .None
+    let to = std.num.parse_u64(parts[1u64]) ?? return .None
+    .Some((from.to_i64(), to.to_i64()))
+}
+
+/// The user leaves the PC: it is locked, goes to sleep or shuts down. It is written down because
+/// the program may not be here when they come back.
+fn Runtime.leave(mut r: Runtime) needs { std.sys.Fs, std.sys.Clock, Sql } {
+    if r.left_at != 0i64 || !(r.l.tracking.running() is .Some(_)) { return }
+    r.left_at = epoch_millis()
+    try { save_setting(mut r.db, "left-at", "${r.left_at}")? } catch { e => r.db_failed(e) }
+}
+
+/// The user is back. A long absence is something to decide about the next time Vein opens.
+fn Runtime.come_back(mut r: Runtime) needs { std.sys.Fs, std.sys.Clock, Sql, Win, Com, Display, Uia } fails { DbError } {
+    let from = r.left_at
+    let now = epoch_millis()
+    if from == 0i64 { return }
+    r.left_at = 0i64
+    save_setting(mut r.db, "left-at", "")?
+    let .Some(i) = r.l.tracking.running() else { return }
+    if from < r.l.tracking.spans[i].from || now - from < AWAY_LEAST { return }
+    save_setting(mut r.db, "away", "$from-$now")?
+    r.reload_time()?
+    r.dirty = true
+}
+
+// ---- Features, threads and updates ----
+
+/// A feature that is off keeps no shortcut, and lets others have it.
+fn Runtime.sync_features(mut r: Runtime) needs { Win, Uia } {
+    let defs = commands()
+    for i in 0u64..defs.len() {
+        let slot = hotkey_slot(.Command, defs[i].key)
+        let there = false
+        for b in r.keys.all { if b.slot == slot { there = true } }
+        let wanted = r.l.commands[i].hotkey.is_set() && r.l.offers_command(defs[i].id)
+        if there && !wanted { r.keys.clear(slot) }
+        if there || !wanted || r.measuring { continue }
+        let canonical = r.l.commands[i].hotkey.canonical.clone()
+        let error = r.keys.set(slot, canonical, .Command(i))
+        if error.len() > 0u64 { r.l.status = "Saved shortcut for ${defs[i].key} could not be registered: $error" }
+    }
+}
+
+fn Runtime.open_thread(mut r: Runtime, address: str) needs { Win, Mem, Uia } {
+    if !address.starts_with("t3code://") { r.l.say("T3 Code did not say where the thread is"); return }
+    let error = shell_execute(address, "", "", "")
+    if error.len() > 0u64 { r.l.status = "Could not open T3 Code: $error" }
+}
+
+fn NewThread.again(t: NewThread) -> NewThread { NewThread { project: t.project.clone(), message: t.message.clone(), image: t.image.clone(), worktree: t.worktree, open: t.open } }
+
+/// Change to the new version, which is already next to the program.
+fn Runtime.restart(mut r: Runtime) needs { std.sys.Fs, Win, Ocr, Uia } {
+    let program = program_path()
+    let error = replace_program()
+    if error.len() > 0u64 { r.l.set_replaced(error); return }
+    if start_updated(program, !r.shown) { r.quit = true } else { r.l.say("Vein is up to date the next time it starts") }
 }
 
 fn Runtime.copy_snippet(mut r: Runtime, id: i64, paste: bool) needs { std.sys.Fs, Sql, Win, Mem, Uia } fails { DbError } {
@@ -316,13 +432,7 @@ fn Runtime.register_hotkeys(mut r: Runtime, mode: str) needs { Win, Uia } {
     if mode != "disabled" && r.keys.set("launcher", launcher, .Launcher).len() > 0u64 {
         r.l.status = "${r.l.settings.launcher.display} belongs to another application · Ctrl+, chooses another shortcut"
     }
-    let defs = commands()
-    for i in 0u64..defs.len() {
-        if !r.l.commands[i].hotkey.is_set() { continue }
-        let canonical = r.l.commands[i].hotkey.canonical.clone()
-        let error = r.keys.set(hotkey_slot(.Command, defs[i].key), canonical, .Command(i))
-        if error.len() > 0u64 { r.l.status = "Saved shortcut for ${defs[i].key} could not be registered: $error" }
-    }
+    r.sync_features()
     r.sync_app_hotkeys()
 }
 
@@ -345,6 +455,8 @@ fn Runtime.on_hotkey(mut r: Runtime, k: Lanes, id: i32) needs { std.sys.Fs, std.
             .View(view) => if r.shown && previous == 0u64 && r.l.nav.view == view { r.l.hide() } else { r.l.show_view(view, previous); r.open_window() }
             // The launcher stays as it is: it may be what the user wants to capture.
             .Capture(kind) => r.l.asks.push(.Capture(kind))
+            // These answer with a sound: the launcher may not be open.
+            .Do => if commands()[i].id == .StopTracking { r.l.stop_tracking(); let _ = Win.beep(0u32) } else { r.l.install_update() }
         }
     }
     if app.len() > 0u64 { r.l.hide(); r.l.asks.push(.Launch(app.clone(), false)) }
@@ -490,7 +602,10 @@ fn Runtime.act(mut r: Runtime, a: Act) needs { std.sys.Clock, Win, Uia } {
         .Actions => r.l.toggle_actions()
         .SaveDraft => r.l.save_draft()
         .NewSnippet => r.l.run_snippet(.New)
-        .Download => r.l.open_download()
+        .Download => r.l.install_update()
+        .Gear => if r.l.nav.view == .Settings { r.l.show_home() } else { r.l.go_to(.Settings) }
+        .Tracking => r.l.go_to(.Time)
+        .ChangeProject => r.l.run_thread(.ChangeProject)
         .None | .Query | .Draft => {}
     }
 }
@@ -505,12 +620,14 @@ fn Runtime.on_wheel(mut r: Runtime, w: u64) needs { Win, Uia } {
 
 // ---- The keyboard ----
 
-fn Runtime.on_key(mut r: Runtime, vk: u32, l: i64) -> bool needs { Win, Mem, Uia } {
+fn Runtime.on_key(mut r: Runtime, vk: u32, l: i64) -> bool needs { std.sys.Clock, Win, Mem, Uia } {
     let right_alt = held(165i32)
     let key = Key { vk, ctrl: held(17i32) && !right_alt, alt: held(18i32) && !right_alt, shift: held(16i32), win: held(91i32) || held(92i32), repeat: (l & 0x40000000i64) != 0i64 }
     r.v.caret_on = true
     r.blinks = 0u32
     r.dirty = true
+    // What Enter does may depend on what time it is.
+    if vk == VK_ENTER { r.l.time = moment() }
     let recording = !(r.l.recording is .None)
     // A modifier on its own is not a shortcut yet.
     if vk == 16u32 || vk == 17u32 || vk == 18u32 || vk == 91u32 || vk == 92u32 { return recording }
@@ -518,7 +635,7 @@ fn Runtime.on_key(mut r: Runtime, vk: u32, l: i64) -> bool needs { Win, Mem, Uia
     if recording { chosen = shortcut_from_key(key_code(vk, ((l >> 16i64) & 255i64).to_u32()), Win.map_key(vk, 2u32) & 32767u32, key.ctrl, key.alt, key.shift, key.win) }
     if r.l.on_key(key, chosen) { return true }
     if key.alt || key.win { return false }
-    let draft = r.l.drafting() && r.l.in_draft
+    let draft = r.l.writes_draft()
     if draft && !key.ctrl && (vk == VK_UP || vk == VK_DOWN) {
         let at = r.v.draft_step(r.l, vk == VK_DOWN)
         r.l.draft.move_to(at, key.shift)
@@ -542,7 +659,7 @@ fn Runtime.on_key(mut r: Runtime, vk: u32, l: i64) -> bool needs { Win, Mem, Uia
 fn Runtime.changed(mut r: Runtime, draft: bool) { if draft { r.l.confirming = .None; r.l.reveal = true } else { r.l.on_query() } }
 
 fn Runtime.insert(mut r: Runtime, text: str, typing: bool) {
-    let draft = r.l.drafting() && r.l.in_draft
+    let draft = r.l.writes_draft()
     if draft { r.l.draft.insert(text, typing) } else { r.l.input.insert(text, typing) }
     r.changed(draft)
     r.dirty = true
@@ -564,7 +681,7 @@ fn Runtime.on_char(mut r: Runtime, w: u64) {
 fn Runtime.start_capture(mut r: Runtime, kind: CaptureKind) needs { Win, Mem, Ocr, Display, Desk, Uia } {
     if r.overlay is .Some(_) { return }
     if kind == .Record && r.film.process != 0u64 { r.stop_film(); return }
-    r.overlay = open_overlay(kind, r.closed)
+    r.overlay = open_overlay(kind, r.closed, r.l.offers(.Threads) && !r.l.drafting())
     r.closed = false
     if r.overlay is .None { r.l.say("Could not capture the screen: Windows does not let it be copied") }
 }
@@ -596,7 +713,7 @@ fn Runtime.end_film(mut r: Runtime) needs { Win, Mem, Ocr, Uia } {
 }
 
 /// A message for the capture. Returns whether there was one.
-fn Runtime.on_overlay(mut r: Runtime, k: Lanes, m: [u64; 6]) -> bool needs { Win, Mem, Ocr, Desk, Uia } {
+fn Runtime.on_overlay(mut r: Runtime, k: Lanes, m: [u64; 6]) -> bool needs { std.sys.Clock, Win, Mem, Ocr, Desk, Uia } {
     let mine = if r.overlay is .Some(o) { o.window == m[0] } else { false }
     if !mine { return false }
     if m[1].to_u32() == 0x0Fu32 { return false }
@@ -608,11 +725,20 @@ fn Runtime.on_overlay(mut r: Runtime, k: Lanes, m: [u64; 6]) -> bool needs { Win
         if step == .Continue { r.overlay = .Some(move o) } else {
             let zone = if (o.kind == .Scroll || o.kind == .Record) && step == .Finish { (o.s.selection ?? NOWHERE).shared(o.shot.area) } else { NOWHERE }
             let filming = o.kind == .Record
+            let picture = ""
+            if step == .Send {
+                // It opens while the capture is still in front, or Windows would not let it come.
+                r.l.time = moment()
+                picture = "${r.shots}\\${shot_name(r.l.time)}"
+                r.l.compose_with(picture, o.previous)
+                r.open_window()
+            }
             let dib = o.close(step)
             if !zone.is_empty() && filming { r.start_film(zone) } else if !zone.is_empty() {
                 r.l.say("Scrolling capture… press Esc to stop")
                 let _ = k.images.try_send(.Scroll(zone))
-            } else if dib.len() > 0u64 { let _ = k.images.try_send(.Captured(move dib, o.kind == .Text)) }
+            } else if picture.len() > 0u64 { let _ = k.images.try_send(.Attach(move dib, move picture, r.l.time)) }
+            else if dib.len() > 0u64 { let _ = k.images.try_send(.Captured(move dib, o.kind == .Text)) }
             // A copy of every screen was just freed.
             give_back_memory()
         }
@@ -622,7 +748,7 @@ fn Runtime.on_overlay(mut r: Runtime, k: Lanes, m: [u64; 6]) -> bool needs { Win
     true
 }
 
-fn Runtime.on_message(mut r: Runtime, k: Lanes, m: [u64; 6]) needs { std.sys.Fs, std.sys.Clock, Sql, Win, Mem, Ocr, Display, Desk, Uia } {
+fn Runtime.on_message(mut r: Runtime, k: Lanes, m: [u64; 6]) needs { std.sys.Fs, std.sys.Clock, Sql, Win, Mem, Ocr, Display, Desk, Uia, Com } {
     let what = m[1].to_u32()
     let w = m[2]
     let l = m[3].to_i64()
@@ -649,7 +775,7 @@ fn Runtime.on_message(mut r: Runtime, k: Lanes, m: [u64; 6]) needs { std.sys.Fs,
         if what == WRITE_MESSAGE {
             let text = written(l.to_u64())
             r.dirty = true
-            r.l.in_draft = w == 3u64 && r.l.drafting()
+            r.l.in_draft = w == 3u64 && (r.l.drafting() || r.l.nav.view == .Compose)
             if r.l.in_draft { r.l.draft = Field.of(text, true) } else { r.l.input = Field.of(text, false) }
             let draft = r.l.in_draft
             r.changed(draft)
@@ -663,7 +789,19 @@ fn Runtime.on_message(mut r: Runtime, k: Lanes, m: [u64; 6]) needs { std.sys.Fs,
         if what == 0x312u32 { r.on_hotkey(k, w.to_i32()); return }
         if what == 0x31Du32 || what == RELAYED + 0x31Du32 { r.on_copied(k); return }
         if what == RELAYED + 1u32 || what == TRAY_MESSAGE { r.on_tray(l); return }
-        if what == RELAYED + 0x16u32 { if w != 0u64 { r.quit = true }; return }
+        // Windows closes, or asks before it does: then there may be no time for more.
+        if what == RELAYED + 0x11u32 { r.leave(); return }
+        if what == RELAYED + 0x16u32 { if w != 0u64 { r.quit = true } else if !r.locked { try { r.come_back()? } catch { e => r.db_failed(e) } }; return }
+        if what == SESSION_MESSAGE || what == RELAYED + SESSION_MESSAGE || what == RELAYED + 0x218u32 {
+            let power = what == RELAYED + 0x218u32
+            if !power && w == 7u64 { r.locked = true }
+            if !power && w == 8u64 { r.locked = false }
+            let gone = w == if power { 4u64 } else { 7u64 }
+            let back = if power { w == 7u64 || w == 18u64 } else { w == 8u64 }
+            if gone { r.leave() }
+            if back && !r.locked { try { r.come_back()? } catch { e => r.db_failed(e) } }
+            return
+        }
         // Explorer started again and lost the icon.
         if r.taskbar_message != 0u32 && what == RELAYED + 0x3FFu32 && w == r.taskbar_message.to_u64() { let _ = tray(r.control, r.tray_icon, true); return }
     }
@@ -685,6 +823,7 @@ fn Runtime.activate(mut r: Runtime) needs { std.sys.Clock, Win, Mem, Uia } {
 
 /// Something was copied somewhere.
 fn Runtime.on_copied(mut r: Runtime, k: Lanes) needs { std.sys.Fs, std.sys.Clock, Sql, Win, Mem, Uia } {
+    if !r.l.offers(.Clipboard) { return }
     let source = source_application()
     let copied = read_copied()
     try {
@@ -700,14 +839,14 @@ fn Runtime.on_copied(mut r: Runtime, k: Lanes) needs { std.sys.Fs, std.sys.Clock
 
 // ---- What the threads say ----
 
-fn Runtime.hear(mut r: Runtime, k: Lanes) needs { std.sys.Fs, std.sys.Clock, Sql, Win, Mem, Uia } {
+fn Runtime.hear(mut r: Runtime, k: Lanes) needs { std.sys.Fs, std.sys.Clock, Sql, Win, Mem, Uia, Ocr } {
     loop {
         let one = k.news.try_recv()
         if move one is .Ok(news) { r.dirty = true; try { r.on_news(k, move news)? } catch { e => r.db_failed(e) } } else { return }
     }
 }
 
-fn Runtime.on_news(mut r: Runtime, k: Lanes, move n: News) needs { std.sys.Fs, std.sys.Clock, Sql, Win, Mem, Uia } fails { DbError } {
+fn Runtime.on_news(mut r: Runtime, k: Lanes, move n: News) needs { std.sys.Fs, std.sys.Clock, Sql, Win, Mem, Uia, Ocr } fails { DbError } {
     match move n {
         .Status(text) => r.l.status = move text
         .Preview(id, p) => if r.shown { r.l.set_preview(id, move p) }
@@ -721,9 +860,11 @@ fn Runtime.on_news(mut r: Runtime, k: Lanes, move n: News) needs { std.sys.Fs, s
             // The clipboard is shared with everything else, so measuring leaves it alone.
             if r.measuring { try { std.sys.Fs.write("${r.images}\\capture.png", png)? } catch { _ => {} } }
             else if !write_image(r.control, png.view_of(), dib.view_of()) { r.l.say("Windows did not let the clipboard change"); return }
-            try { ingest_image(mut r.db, r.images, png, w, h, "", epoch_millis())? } catch { _ => r.l.say("The image could not be kept") }
-            r.reload_clips()?
-            r.read_images(k)?
+            if r.l.offers(.Clipboard) {
+                try { ingest_image(mut r.db, r.images, png, w, h, "", epoch_millis())? } catch { _ => r.l.say("The image could not be kept") }
+                r.reload_clips()?
+                r.read_images(k)?
+            }
             r.l.status = "Copied · $w × $h"
         }
         .Text(found) => {
@@ -734,8 +875,7 @@ fn Runtime.on_news(mut r: Runtime, k: Lanes, move n: News) needs { std.sys.Fs, s
                 let _ = Win.beep(0u32)
                 r.l.say("There is no text in that part of the screen")
             } else if write_text(r.control, text) {
-                ingest_text(mut r.db, r.images, text, "", epoch_millis())?
-                r.reload_clips()?
+                if r.l.offers(.Clipboard) { ingest_text(mut r.db, r.images, text, "", epoch_millis())?; r.reload_clips()? }
                 r.l.say("Copied the text of the screen")
             }
         }
@@ -749,12 +889,23 @@ fn Runtime.on_news(mut r: Runtime, k: Lanes, move n: News) needs { std.sys.Fs, s
         .Files(query, files, error) => r.l.set_files(query, move files, error)
         .ImageTexts(found) => { for one in found { let (id, text) = one; set_image_text(mut r.db, id, text)? }; r.reload_clips()? }
         .Update(version, error) => r.l.set_update(version, error)
+        .Progress(percent) => r.l.set_progress(percent)
+        .Installed(error) => if r.l.set_installed(error) { r.restart() }
+        .Threads(projects, waiting) => r.l.set_threads(move projects, move waiting)
+        .Started(job, address, error) => {
+            if error.len() > 0u64 {
+                // The launcher is hidden, and the user believes that the thread is running.
+                let _ = Win.beep(0x10u32)
+                r.l.thread_failed(job, error)
+            } else if job.open { r.open_thread(address) } else if !r.l.writing() { r.l.status = "Started a thread in ${r.l.project_title(job.project)}" }
+        }
+        .Attached(path, thumb) => if r.l.image == path { r.l.thumb = move thumb }
     }
 }
 
 /// Send the images nobody has read yet to be read.
 fn Runtime.read_images(mut r: Runtime, k: Lanes) needs { std.sys.Fs, Sql } fails { DbError } {
-    if r.measuring { return }
+    if r.measuring || !r.l.offers(.Clipboard) { return }
     for one in unread_images(mut r.db)? { let (id, hash) = one; let _ = k.texts.try_send(.Read(id, "${r.images}\\$hash.png")) }
 }
 
@@ -770,6 +921,7 @@ fn serve_images(k: Lanes) needs { std.sys.Fs, Win, Desk, Uia } {
             // A capture whose text is wanted is not kept.
             .Captured(dib, reading) => captured_image(k, move dib, reading)
             .Scroll(zone) => scroll_image(k, zone)
+            .Attach(dib, path, m) => keep_shot(k, move dib, path, m)
         }
     }
 }
@@ -821,13 +973,14 @@ fn keep_image(k: Lanes, move copied: Copied, source: str) needs { Win, Uia } {
 
 // ---- Starting ----
 
-fn load(folder: str, checking: bool) -> (Database, Launcher) needs { std.sys.Fs, std.sys.Clock, Sql, Win, Uia } fails { DbError, std.sys.IoError } {
+fn load(folder: str, home: str, checking: bool) -> (Database, Launcher) needs { std.sys.Fs, std.sys.Clock, Sql, Win, Uia } fails { DbError, std.sys.IoError } {
     std.sys.Fs.make_dir_all(folder)?
     let db = open_store("$folder\\vein.db")?
     let settings = load_settings(mut db)?
     settings.check_updates = settings.check_updates && checking
     let apps = load_apps(mut db)?
     let l = Launcher {
+        has_threads: std.sys.Fs.exists(thread_command(home))?, updates_itself: !program_path().contains("\\WindowsApps\\")
         all_clips: recent_clips(mut db)?, commands: command_states(mut db)?, snippets: load_snippets(mut db)?
         indexing: apps.len() == 0u64, apps: move apps, settings: move settings, time: moment()
     }
@@ -835,21 +988,23 @@ fn load(folder: str, checking: bool) -> (Database, Launcher) needs { std.sys.Fs,
     (db, l)
 }
 
-pub fn run(hidden: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, Sql, Win, Mem, Com, Ole, Ocr, Web, Display, Desk, Uia } {
+pub fn run(hidden: bool, updated: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, Sql, Win, Mem, Com, Ole, Ocr, Web, Display, Desk, Uia } {
     let measured = environment("VEIN_MEASURING")
     let measuring = measured.len() > 0u64
     let mode = environment("VEIN_HOTKEY_MODE")
     let _ = Win.dpi_aware(-4i64)
+    if updated { await_instance(if measuring { ".$measured" } else { "" }) }
     let activated = claim_instance(if measuring { ".$measured" } else { "" })
     if activated == 0u64 { return 0u8 }
     let folder = "${environment("LOCALAPPDATA")}\\Vein"
     try {
-        let (db, l) = load(folder, mode.len() == 0u64 && !measuring)?
+        let home = environment("USERPROFILE")
+        let (db, l) = load(folder, home, mode.len() == 0u64 && !measuring)?
         register_window()
         let control = control_window()
         let r = Runtime {
-            l: move l, v: Look { c: Canvas.new(1i32, 1i32, 1.0), home: environment("USERPROFILE") }, db, images: "$folder\\clipboard-images"
-            control, keys: Hotkeys { window: control }, measuring, blink_ms: std.num.max(Win.blink_time(), 200u32)
+            l: move l, v: Look { c: Canvas.new(1i32, 1i32, 1.0), home: home.clone() }, db, images: "$folder\\clipboard-images"
+            shots: "$folder\\t3", home: home.clone(), control, keys: Hotkeys { window: control }, measuring, blink_ms: std.num.max(Win.blink_time(), 200u32)
         }
         // Windows is asked for the applications again once a day.
         let force = environment("VEIN_FORCE_APP_INDEX_REFRESH") == "1"
@@ -863,15 +1018,25 @@ pub fn run(hidden: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio,
             let _ = Win.listen_clipboard(control)
         }
         if discover { let _ = k.apps.try_send(.Discover) }
-        try { r.read_images(k)? } catch { e => r.db_failed(e) }
+        try {
+            r.read_images(k)?
+            r.reload_time()?
+            // The PC was turned off with a project running.
+            r.left_at = (std.num.parse_u64(setting(mut r.db, "left-at")?) ?? 0u64).to_i64()
+            r.come_back()?
+        } catch { e => r.db_failed(e) }
+        if updated { r.l.status = "Updated to $VERSION" }
         if !hidden { r.l.show_root(r.previous()); r.open_window() }
         let icons = "$folder\\icons"
         scope {
             let t0 = fork { serve_images(k) }
-            let t1 = fork { serve_apps(k, icons) }
+            let t1 = fork { serve_apps(k, icons, home) }
             let t2 = fork { serve_files(k) }
             let t3 = fork { serve_texts(k) }
+            if updated { after_update() }
             r.live(k, activated)
+            // Time while Vein is closed is something to ask about.
+            r.leave()
             // The end of its input stops it, and the file is finished.
             r.film.stop()
             std.sync.Channel.close(k.images)
@@ -895,7 +1060,7 @@ pub fn run(hidden: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio,
     } catch { _ => { std.sys.Stdio.eprintln("[startup] the data of Vein cannot be opened"); 1u8 } }
 }
 
-fn Runtime.live(mut r: Runtime, k: Lanes, activated: u64) needs { std.sys.Fs, std.sys.Clock, Sql, Win, Mem, Ocr, Display, Desk, Uia } {
+fn Runtime.live(mut r: Runtime, k: Lanes, activated: u64) needs { std.sys.Fs, std.sys.Clock, Sql, Win, Mem, Ocr, Display, Desk, Uia, Com } {
     let m: [u64; 6] = [0u64; 6]
     while !r.quit {
         while Win.next_message(mut m, 0u64, 0u32, 0u32, 1u32) != 0i32 { r.on_message(k, m) }
@@ -903,12 +1068,19 @@ fn Runtime.live(mut r: Runtime, k: Lanes, activated: u64) needs { std.sys.Fs, st
         r.attend(k)
         if r.dirty && r.shown { r.paint() }
         // The caret stops after a while, as in the rest of Windows, so nothing runs.
-        let blinking = r.shown && r.focused && r.blinks < 20u32
+        // A clock that is in sight changes every second in its view, and every minute elsewhere.
+        let counting = r.shown && r.l.tracking.running() is .Some(_) && (r.l.nav.view == .Time || r.l.nav.view == .Root)
+        let clock = counting && r.l.nav.view == .Time
+        let tick: u32 = if !counting { 4294967295u32 } else if clock { 1000u32 } else { 60000u32 }
+        let since = epoch_millis() - r.l.time.now
+        let left: u32 = if !counting { tick } else if since >= tick.to_i64() || since < 0i64 { 0u32 } else { (tick.to_i64() - since).to_u32() }
+        let blinking = r.shown && r.focused && r.blinks < 20u32 && !clock
         let handles: [u64; 2] = [activated, r.film.process]
         let filming = r.film.process != 0u64
-        let why = Win.wait_input(if filming { 2u32 } else { 1u32 }, handles, if blinking { r.blink_ms } else { 4294967295u32 }, 0x4FFu32, 4u32)
+        let why = Win.wait_input(if filming { 2u32 } else { 1u32 }, handles, if blinking { std.num.min(r.blink_ms, left) } else { left }, 0x4FFu32, 4u32)
         if why == 0u32 { r.activate() }
         if why == 1u32 && filming { r.end_film() }
-        if why == 258u32 { r.blinks += 1u32; r.v.caret_on = !r.v.caret_on; if r.blinks == 20u32 { r.v.caret_on = true }; r.v.toggle_caret(r.window) }
+        if why == 258u32 && counting && (!blinking || left <= r.blink_ms) { r.l.time = moment(); r.v.caret_on = true; r.dirty = true }
+        else if why == 258u32 { r.blinks += 1u32; r.v.caret_on = !r.v.caret_on; if r.blinks == 20u32 { r.v.caret_on = true }; r.v.toggle_caret(r.window) }
     }
 }

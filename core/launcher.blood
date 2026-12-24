@@ -3,7 +3,7 @@
 /// It touches neither Windows nor the disk. What has to happen outside goes to `asks`, in order.
 namespace vein
 
-pub const VERSION: str = "0.2.0"
+pub const VERSION: str = "0.2.1"
 const CLIP_LIMIT: u64 = 500u64
 const ROOT_LIMIT: u64 = 100u64
 const ICON_PREFETCH: u64 = 32u64
@@ -17,6 +17,8 @@ pub struct RootItem {
     folder: str = ""
     packaged: bool = false
     alias: str = ""
+    /// What also calls it, shown while it has no alias.
+    word: str = ""
     uses: i64 = 0i64
     used: i64 = 0i64
 }
@@ -33,15 +35,17 @@ pub struct RootItem {
     ClipSnippet(i64)
     /// Name of a snippet, next to its text. Zero is a new one.
     Snippet(i64)
+    /// The times of a project today.
+    Times(str)
 }
 
 /// Whose shortcut is being recorded.
 @derive(Eq) pub enum Recording { None, Launcher, Item(RootKind, str) }
 
 /// What only happens when it is asked for twice in a row.
-@derive(Copy, Eq) pub enum Confirming { None, ClearUnpinned, DeleteSnippet, DiscardDraft }
+@derive(Copy, Eq) pub enum Confirming { None, ClearUnpinned, DeleteSnippet, DiscardDraft, ForgetProject }
 
-pub enum SettingRow { Shortcut, SearchEngine, UpdateChecks, Version, IgnoredApp(str) }
+pub enum SettingRow { Shortcut, SearchEngine, UpdateChecks, Version, IgnoredApp(str), Feature(Feature) }
 
 pub fn SettingRow.title(r: SettingRow) -> str {
     match r {
@@ -50,10 +54,16 @@ pub fn SettingRow.title(r: SettingRow) -> str {
         .UpdateChecks => "Look for New Versions"
         .Version => "Version"
         .IgnoredApp(name) => name.clone()
+        .Feature(f) => f.name()
     }
 }
 
-@derive(Eq) pub enum Update { Unknown, Checking, Latest, Available(str), Failed(str) }
+/// `Ready` is downloaded and waits for the user to finish what they are doing.
+@derive(Eq) pub enum Update { Unknown, Checking, Latest, Available(str), Downloading(str, u64), Ready(str), Failed(str) }
+
+fn SettingRow.again(r: SettingRow) -> SettingRow {
+    match r { .Shortcut => .Shortcut, .SearchEngine => .SearchEngine, .UpdateChecks => .UpdateChecks, .Version => .Version, .IgnoredApp(n) => .IgnoredApp(n.clone()), .Feature(f) => .Feature(f) }
+}
 
 @derive(Eq) pub enum FileSearch {
     /// The view is closed and the index with it.
@@ -103,6 +113,19 @@ pub enum Ask {
     SearchFiles(str)
     ReleaseFiles
     CheckUpdate
+    Install(str)
+    Restart
+    /// The user turned a feature on or off.
+    FeaturesChanged
+    LoadThreads
+    StartThread(NewThread)
+    OpenThread(str)
+    Track(str)
+    StopTracking
+    ReplaceToday(str, Vec<(i64, i64)>)
+    ForgetProject(str)
+    /// The time away is over; whether to take it out.
+    Away(bool)
     Icons(Vec<str>)
     LoadPreview(i64)
 }
@@ -134,6 +157,24 @@ pub struct Launcher {
     settings: Settings
     setting_rows: Vec<SettingRow> = []
     update: Update = .Unknown
+    /// Whether this copy can replace itself. The one from the Store cannot.
+    updates_itself: bool = true
+    /// Whether this PC has T3 Code.
+    has_threads: bool = false
+    projects: Vec<Project> = []
+    waiting: Vec<Waiting> = []
+    thread_list: Vec<RootItem> = []
+    /// The message for a new thread: its project, its text while its view is closed, its picture,
+    /// and whether it gets a copy of the code for itself.
+    project: str = ""
+    message: str = ""
+    image: str = ""
+    thumb: Preview = .None
+    worktree: bool = false
+    tracking: Tracking = Tracking {}
+    /// Projects shown in Track Time. The last one is new when `time_new`.
+    time_rows: Vec<str> = []
+    time_new: bool = false
     next_check: i64 = 0i64
     indexing: bool
     icons: Icons = Icons {}
@@ -200,10 +241,20 @@ pub fn Launcher.say(mut l: Launcher, text: str) { l.status = text.clone() }
 /// Whether a snippet is being written, which must survive hiding the launcher.
 pub fn Launcher.drafting(l: Launcher) -> bool { l.editing is .Snippet(_) }
 
+/// The same, for a snippet or for a message.
+pub fn Launcher.writing(l: Launcher) -> bool { l.drafting() || l.composing() }
+
+/// Whether the keys go to a text of several lines.
+pub fn Launcher.writes_draft(l: Launcher) -> bool { l.in_draft && (l.drafting() || l.nav.view == .Compose) }
+
+/// Whether closing the program now would lose something.
+pub fn Launcher.busy(l: Launcher) -> bool { l.filming || l.writing() || l.message.trim_view().len() > 0u64 || !(l.editing is .None) || !(l.recording is .None) }
+
 // ---- Opening and closing ----
 
 pub fn Launcher.show_root(mut l: Launcher, previous: u64) {
-    if !l.drafting() {
+    if !l.writing() {
+        l.leave_message()
         if l.nav.view != .Root { l.say("Ready") }
         l.nav.show_root()
         l.nav.set_text("")
@@ -212,14 +263,16 @@ pub fn Launcher.show_root(mut l: Launcher, previous: u64) {
 }
 
 pub fn Launcher.show_view(mut l: Launcher, view: View, previous: u64) {
-    if !l.drafting() { l.open_view(view, .Hotkey) }
+    if !l.writing() { l.open_view(view, .Hotkey) }
     l.show(previous)
 }
 
 /// Go to the view of a command, which gives the footer its name.
 fn Launcher.open_view(mut l: Launcher, view: View, origin: Origin) {
+    l.leave_message()
     l.nav.open(view, origin)
-    l.filter = 0u64
+    // Settings open in their second page, the one with the features.
+    l.filter = if view == .Settings { 1u64 } else { 0u64 }
     l.scroll = 0.0
     l.searched = false
     l.status = "Ready"
@@ -229,7 +282,8 @@ fn Launcher.open_view(mut l: Launcher, view: View, origin: Origin) {
 fn Launcher.show(mut l: Launcher, previous: u64) {
     if previous != 0u64 { l.previous = previous }
     l.recording = .None
-    if !l.drafting() {
+    if l.offers(.Threads) { l.ask(.LoadThreads) }
+    if !l.writing() {
         l.editing = .None
         l.sync_input()
         l.refresh()
@@ -242,6 +296,7 @@ pub fn Launcher.hide(mut l: Launcher) {
     l.recording = .None
     if !l.drafting() { l.editing = .None }
     l.confirming = .None
+    if !l.composing() && l.message.trim_view().len() == 0u64 { l.forget_image() }
     l.release_preview()
     l.release_files()
     l.ask(.Hide)
@@ -262,8 +317,20 @@ fn Launcher.sync_input(mut l: Launcher) {
     l.in_draft = false
 }
 
-fn Launcher.go_to(mut l: Launcher, view: View) {
-    l.open_view(view, .Root)
+pub fn Launcher.go_to(mut l: Launcher, view: View) { l.go_from(view, .Root) }
+
+/// Back to the first view, from any other.
+pub fn Launcher.show_home(mut l: Launcher) {
+    l.nav.show_root()
+    l.release_preview()
+    l.sync_input()
+    l.say("Ready")
+    l.refresh()
+}
+
+fn Launcher.go_from(mut l: Launcher, view: View, origin: Origin) {
+    l.confirming = .None
+    l.open_view(view, origin)
     l.release_preview()
     l.sync_input()
     l.refresh()
@@ -280,6 +347,9 @@ pub fn Launcher.refresh(mut l: Launcher) {
         .Files => { l.file_search = .Running; l.ask(.SearchFiles(l.nav.text().to_owned())) }
         .Settings => l.collect_settings()
         .Snippets => l.collect_snippets()
+        .Threads => l.collect_threads()
+        .Time => l.collect_time()
+        .Compose => {}
     }
 }
 
@@ -349,11 +419,17 @@ fn Launcher.index_root(mut l: Launcher) {
     let items: Vec<RootItem> = []
     let hays: Vec<str> = []
     let defs = commands()
+    let new_version: str = match l.update { .Available(v) | .Downloading(v, _) | .Ready(v) => v.clone(), _ => "" }
+    let running = if l.tracking.running() is .Some(i) { l.tracking.spans[i].project.clone() } else { "" }
     for i in 0u64..defs.len() {
+        let id = defs[i].id
+        if !l.offers_command(id) && !(id == .RecordScreen && l.filming) { continue }
+        if (id == .StopTracking && running.len() == 0u64) || (id == .UpdateVein && new_version.len() == 0u64) { continue }
+        let words = std.text.join(defs[i].words, " ")
         let extra = if defs[i].id == .CaptureText { " capture OCR" } else if defs[i].id == .CaptureScroll { " capture scroll long" } else if defs[i].id == .RecordScreen { " capture video film start stop" } else if defs[i].target is .Capture(_) { " capture" } else { "" }
-        let name = if defs[i].id == .RecordScreen && l.filming { "Stop Recording" } else { defs[i].name.clone() }
-        hays.push("$name Vein command$extra ${l.commands[i].alias}")
-        items.push(RootItem { kind: .Command, id: defs[i].key.clone(), title: move name, alias: l.commands[i].alias.clone(), uses: l.commands[i].uses, used: l.commands[i].used })
+        let name = if id == .RecordScreen && l.filming { "Stop Recording" } else if id == .StopTracking { "Stop Tracking $running" } else if id == .UpdateVein { "Update Vein to $new_version" } else { defs[i].name.clone() }
+        hays.push("$name Vein command$extra $words ${l.commands[i].alias}")
+        items.push(RootItem { kind: .Command, id: defs[i].key.clone(), title: move name, alias: l.commands[i].alias.clone(), word: if defs[i].words.len() > 0u64 { defs[i].words[0u64].clone() } else { "" }, uses: l.commands[i].uses, used: l.commands[i].used })
     }
     for a in l.apps {
         hays.push("${a.name} application${if a.packaged { " store packaged" } else { "" }} ${a.alias}")
@@ -388,7 +464,7 @@ fn RootItem.frecency(r: RootItem) -> i64 {
 }
 
 fn RootItem.again(r: RootItem) -> RootItem {
-    RootItem { kind: r.kind, id: r.id.clone(), title: r.title.clone(), folder: r.folder.clone(), packaged: r.packaged, alias: r.alias.clone(), uses: r.uses, used: r.used }
+    RootItem { kind: r.kind, id: r.id.clone(), title: r.title.clone(), folder: r.folder.clone(), packaged: r.packaged, alias: r.alias.clone(), word: r.word.clone(), uses: r.uses, used: r.used }
 }
 
 /// What orders Root Search, from what matters most to what matters least.
@@ -396,6 +472,11 @@ fn RootItem.again(r: RootItem) -> RootItem {
 
 fn Launcher.collect_root(mut l: Launcher) {
     let query = l.nav.text().trim()
+    if l.called_rows(l.nav.text().to_owned()) is .Some(rows) {
+        l.root = move rows
+        l.nav.clamp(l.root.len())
+        return
+    }
     let keys: Vec<RootKey> = []
     if query.len() == 0u64 {
         for i in 0u64..l.root_all.len() {
@@ -410,17 +491,17 @@ fn Launcher.collect_root(mut l: Launcher) {
         for place in 0u64..ranked.len() {
             let r: view RootItem = l.root_all[ranked[place]]
             let less: i64 = 0i64
-            if r.alias.len() > 0u64 && std.text.lower(r.alias) == lower { less += 1000000i64 }
+            if (r.alias.len() > 0u64 && std.text.lower(r.alias) == lower) || (r.kind == .Command && commands()[command_at(r.id)].words.contains(lower)) { less += 1000000i64 }
             if std.text.lower(r.title).starts_with(lower) { less += 2i64 }
             if r.used > 0i64 { less += std.num.min(r.uses / 4i64, 2i64) }
             keys.push(RootKey { a: std.num.max(place.to_i64() - less, 0i64), b: 0i64 - r.frecency(), place, title: "", at: ranked[place] })
         }
     }
     keys.sort()
-    let found: Vec<RootItem> = []
+    let found: Vec<RootItem> = if query.len() == 0u64 { l.urgent_rows() } else { [] }
     for k in keys { if found.len() < ROOT_LIMIT { found.push(l.root_all[k.at].again()) } }
     // The web comes after every application and command. `Up` goes straight to it.
-    for page in web_pages(query, l.settings.engine) { found.push(RootItem { kind: .WebPage, id: page.url.clone(), title: page.title.clone() }) }
+    if l.offers(.Web) { for page in web_pages(query, l.settings.engine) { found.push(RootItem { kind: .WebPage, id: page.url.clone(), title: page.title.clone() }) } }
     l.root = move found
     l.nav.clamp(l.root.len())
     l.want_icons()
@@ -472,11 +553,15 @@ pub fn Launcher.set_files(mut l: Launcher, query: str, move files: Vec<FileEntry
 
 fn Launcher.collect_settings(mut l: Launcher) {
     let query = std.text.lower(l.nav.text().trim())
-    let rows: Vec<SettingRow> = [.Shortcut, .SearchEngine, .UpdateChecks, .Version]
-    for app in l.settings.ignored { rows.push(.IgnoredApp(app.clone())) }
-    let kept: Vec<SettingRow> = []
-    for row in rows { if std.text.lower(row.title()).contains(query) { kept.push(match row { .Shortcut => .Shortcut, .SearchEngine => .SearchEngine, .UpdateChecks => .UpdateChecks, .Version => .Version, .IgnoredApp(n) => .IgnoredApp(n.clone()) }) } }
-    l.setting_rows = move kept
+    let rows: Vec<SettingRow> = []
+    // Words look in both pages.
+    if l.filter == 0u64 || query.len() > 0u64 {
+        rows = [.Shortcut, .SearchEngine, .UpdateChecks, .Version]
+        for app in l.settings.ignored { rows.push(.IgnoredApp(app.clone())) }
+    }
+    if l.filter == 1u64 || query.len() > 0u64 { for f in FEATURES { rows.push(.Feature(f)) } }
+    l.setting_rows = []
+    for i in 0u64..rows.len() { if std.text.lower(rows[i].title()).contains(query) { l.setting_rows.push(rows[i].again()) } }
     l.nav.clamp(l.setting_rows.len())
 }
 
@@ -521,6 +606,9 @@ pub fn Launcher.count(l: Launcher) -> u64 {
         .Files => l.files.len()
         .Settings => l.setting_rows.len()
         .Snippets => l.shown_snippets.len()
+        .Threads => l.thread_list.len()
+        .Time => l.time_rows.len()
+        .Compose => 1u64
     }
 }
 
@@ -546,11 +634,17 @@ pub fn command_at(key: str) -> u64 {
     0u64
 }
 
+fn Launcher.alias_of(l: Launcher, c: CommandId) -> str {
+    let defs = commands()
+    for i in 0u64..defs.len() { if defs[i].id == c { return l.commands[i].alias.clone() } }
+    ""
+}
+
 pub fn Launcher.hotkey_label(l: Launcher, kind: RootKind, id: str) -> str {
     match kind {
         .Command => l.commands[command_at(id)].hotkey.display.clone()
         .Application => if l.app_at(id) is .Some(i) { l.apps[i].hotkey.display.clone() } else { "" }
-        .WebPage => ""
+        _ => ""
     }
 }
 
@@ -578,8 +672,9 @@ pub fn Launcher.actions_of_setting(l: Launcher) -> Vec<SettingAction> {
             others
         }
         .UpdateChecks => if l.settings.check_updates { [.TurnUpdatesOff] } else { [.TurnUpdatesOn] }
-        .Version => if l.update is .Available(_) { [.OpenDownload, .CheckNow] } else { [.CheckNow] }
+        .Version => if l.update is .Available(_) || l.update is .Ready(_) { if l.updates_itself { [.Install, .OpenDownload, .CheckNow] } else { [.OpenDownload, .CheckNow] } } else { [.CheckNow] }
         .IgnoredApp(_) => [.RecordAgain]
+        .Feature(f) => if l.offers(f) { [.TurnOff(f)] } else { [.TurnOn(f)] }
     }
 }
 
@@ -590,6 +685,9 @@ fn Launcher.action_count(l: Launcher) -> u64 {
         .Files => if l.nav.selected < l.files.len() { 3u64 } else { 0u64 }
         .Settings => l.actions_of_setting().len()
         .Snippets => if l.selected_snippet() is .Some(_) { 5u64 } else { 0u64 }
+        .Threads => 0u64
+        .Time => if l.nav.selected < l.time_rows.len() { time_actions().len() } else { 0u64 }
+        .Compose => l.thread_actions().len()
     }
 }
 
@@ -628,7 +726,7 @@ pub fn Launcher.set_filter(mut l: Launcher, filter: u64) {
     l.nav.close_actions()
     l.nav.selected = 0u64
     l.scroll = 0.0
-    l.collect_clips()
+    if l.nav.view == .Settings { l.collect_settings() } else { l.collect_clips() }
 }
 
 /// Select a row without running it.
@@ -637,6 +735,8 @@ pub fn Launcher.choose(mut l: Launcher, i: u64) { l.nav.close_actions(); if i < 
 /// A click selects a row; clicking the selected row runs it.
 pub fn Launcher.click(mut l: Launcher, i: u64) {
     l.nav.close_actions()
+    // A switch changes with one click.
+    if l.nav.view == .Settings && i < l.setting_rows.len() { if l.setting_rows[i] is .Feature(_) { l.nav.selected = i; l.run_setting(0u64); return } }
     if i == l.nav.selected { let _ = l.follow(l.nav.execute(l.count(), l.action_count())); return }
     if i < l.count() { l.nav.selected = i; l.moved() }
 }
@@ -678,6 +778,9 @@ fn Launcher.execute(mut l: Launcher) {
         .Files => if l.file_search is .Running { l.file_search = .RunningToOpen } else if !(l.file_search is .RunningToOpen) { l.run_file(.Open) }
         .Settings => l.run_setting(0u64)
         .Snippets => l.run_snippet(.Paste)
+        .Threads => if l.nav.selected < l.thread_list.len() { let row = l.thread_list[l.nav.selected].again(); l.open_row(row) }
+        .Time => l.run_time(.StartOrStop)
+        .Compose => l.run_thread(.Start)
     }
 }
 
@@ -688,20 +791,40 @@ pub fn Launcher.execute_action(mut l: Launcher, i: u64) {
         .Files => { let a = file_actions(); if i < a.len() { l.run_file(a[i]) } }
         .Settings => l.run_setting(i)
         .Snippets => { let a = snippet_actions(); if i < a.len() { l.run_snippet(a[i]) } }
+        .Threads => {}
+        .Time => { let a = time_actions(); if i < a.len() { l.run_time(a[i]) } }
+        .Compose => { let a = l.thread_actions(); if i < a.len() { l.run_thread(a[i]) } }
     }
 }
 
 fn Launcher.open_root(mut l: Launcher) {
     if l.nav.selected >= l.root.len() { return }
-    let kind = l.root[l.nav.selected].kind
-    let id = l.root[l.nav.selected].id.clone()
-    match kind {
+    let row = l.root[l.nav.selected].again()
+    l.open_row(row)
+}
+
+fn Launcher.open_row(mut l: Launcher, row: RootItem) {
+    let id = row.id.clone()
+    match row.kind {
+        .Project => l.compose(id)
+        .Thread => l.send_thread(NewThread { project: move id, message: row.folder.clone() })
+        .Track => l.track(id)
+        .Waiting => { l.hide(); l.ask(.OpenThread(move id)) }
+        .Away => {
+            let away = l.tracking.away()
+            l.tracking.away_from = 0i64
+            l.ask(.Away(id == "remove"))
+            l.status = if id == "remove" { "Removed ${away / MINUTE} min" } else { "Kept" }
+            l.nav.selected = 0u64
+            l.collect_root()
+        }
         .Application => l.ask(.Launch(move id, false))
         .WebPage => l.ask(.OpenUrl(move id))
         .Command => {
             let target = commands()[command_at(id)].target
+            let updates = id == "update-vein"
             l.ask(.CommandUsed(move id))
-            match target { .View(v) => l.go_to(v), .Capture(k) => { l.hide(); l.ask(.Capture(k)) } }
+            match target { .View(v) => l.go_to(v), .Capture(k) => { l.hide(); l.ask(.Capture(k)) }, .Do => if updates { l.install_update() } else { l.stop_tracking() } }
         }
     }
 }
@@ -714,6 +837,7 @@ fn Launcher.run_root(mut l: Launcher, a: RootAction) {
     l.nav.close_actions()
     match a {
         .Open => l.open_root()
+        .OpenInThreads => { let message = l.root[l.nav.selected].folder.clone(); l.send_thread(NewThread { project: move id, message: move message, open: true }) }
         .RunAsAdministrator => l.ask(.Launch(move id, true))
         .ShowInExplorer => if l.app_at(id) is .Some(i) { l.ask(.Reveal(l.apps[i].path.clone(), false)) }
         .SetHotkey => l.record(.Item(kind, move id))
@@ -780,7 +904,9 @@ fn Launcher.run_setting(mut l: Launcher, i: u64) {
         .TurnUpdatesOn => { l.save_checks(true); l.check_update() }
         .TurnUpdatesOff => { l.update = .Unknown; l.save_checks(false) }
         .CheckNow => l.check_update()
+        .Install => l.install_update()
         .OpenDownload => l.open_download()
+        .TurnOn(f) | .TurnOff(f) => l.toggle_feature(f)
         .RecordAgain => { let app = l.setting_rows[l.nav.selected].title(); l.ignore(app, false) }
     }
 }
@@ -792,7 +918,49 @@ fn Launcher.ignore(mut l: Launcher, app: str, ignored: bool) {
     l.status = if ignored { "Not recording $app from now on · Ctrl+, undoes it" } else { "Recording $app again" }
 }
 
-pub fn Launcher.open_download(mut l: Launcher) { if l.update is .Available(v) { let url = "https://github.com/p-otero/vein/releases/tag/v$v"; l.ask(.OpenUrl(move url)) } }
+fn Launcher.open_download(mut l: Launcher) {
+    let version: str = match l.update { .Available(v) | .Ready(v) => v.clone(), _ => return }
+    l.ask(.OpenUrl("https://github.com/p-otero/vein/releases/tag/v$version"))
+}
+
+/// Download the new version, or change to it when it is already here.
+pub fn Launcher.install_update(mut l: Launcher) {
+    if !l.updates_itself { l.open_download(); return }
+    let version: str = match l.update {
+        .Ready(_) => { if l.filming { l.say("Stop the recording first") } else { l.ask(.Restart) }; return }
+        .Available(v) => v.clone()
+        _ => return
+    }
+    l.set_state(.Downloading(version.clone(), 0u64))
+    l.ask(.Install(move version))
+}
+
+/// How much of the new version is here, out of 100.
+pub fn Launcher.set_progress(mut l: Launcher, percent: u64) { if l.update is .Downloading(v, _) { l.update = .Downloading(v.clone(), percent) } }
+
+/// The new version is here and checked, or why it is not. Returns whether to change to it now.
+pub fn Launcher.set_installed(mut l: Launcher, error: str) -> bool {
+    let .Downloading(v, _) = l.update else { return false }
+    let version = v.clone()
+    if error.len() > 0u64 { l.set_state(.Available(move version)); l.status = "Could not update: $error"; return false }
+    l.set_state(.Ready(move version))
+    if l.busy() { l.say("Vein is up to date after a restart"); return false }
+    true
+}
+
+/// The new version could not take the place of this one.
+pub fn Launcher.set_replaced(mut l: Launcher, error: str) {
+    let version: str = match l.update { .Ready(v) => v.clone(), _ => "" }
+    if version.len() > 0u64 { l.set_state(.Available(move version)) }
+    l.status = "Could not update: $error"
+}
+
+/// The command that updates is only there when there is something new.
+fn Launcher.set_state(mut l: Launcher, move u: Update) {
+    l.update = move u
+    l.index_root()
+    if l.nav.view == .Root { l.collect_root() }
+}
 
 fn Launcher.check_update(mut l: Launcher) {
     l.update = .Checking
@@ -803,7 +971,7 @@ fn Launcher.check_update(mut l: Launcher) {
 
 /// Look for a new version, at most once a day and only while the user wants it.
 pub fn Launcher.check_update_when_due(mut l: Launcher) {
-    if l.settings.check_updates && !(l.update is .Checking) && !(l.update is .Available(_)) && l.time.now >= l.next_check { l.check_update() }
+    if l.settings.check_updates && (l.update is .Unknown || l.update is .Latest || l.update is .Failed(_)) && l.time.now >= l.next_check { l.check_update() }
 }
 
 pub fn Launcher.set_update(mut l: Launcher, version: str, error: str) {
@@ -811,7 +979,7 @@ pub fn Launcher.set_update(mut l: Launcher, version: str, error: str) {
     if !(l.update is .Checking) { return }
     if error.len() > 0u64 { l.update = .Failed(error.clone()); return }
     l.next_check = l.time.now + DAY
-    l.update = if is_newer(version, VERSION) { .Available(version.clone()) } else { .Latest }
+    l.set_state(if is_newer(version, VERSION) { .Available(version.clone()) } else { .Latest })
 }
 
 pub fn Launcher.run_snippet(mut l: Launcher, a: SnippetAction) {
@@ -862,6 +1030,7 @@ fn Launcher.commit_edit(mut l: Launcher) {
         .ClipSnippet(id) => if value.len() == 0u64 { l.say("A snippet needs a name") } else { l.ask(.ClipToSnippet(id, move value)) }
         // The editor has its own keys, and saves with them.
         .Snippet(_) | .None => {}
+        .Times(project) => if !l.save_times(project, value) { l.editing = .Times(move project); return }
     }
     l.sync_input()
 }
@@ -943,10 +1112,11 @@ pub fn Launcher.on_key(mut l: Launcher, k: Key, hotkey: Option<Hotkey>) -> bool 
         if k.vk == VK_ENTER { l.commit_edit(); return true }
         return k.vk == VK_TAB
     }
+    if l.nav.view == .Compose { return l.on_message_key(k) }
     let clipboard = l.nav.view == .Clipboard
     if k.vk == VK_TAB { l.toggle_actions(); return true }
     if k.vk == VK_ENTER {
-        if k.ctrl && l.nav.view == .Root { l.root_shortcut(.RunAsAdministrator) } else { let _ = l.follow(l.nav.execute(l.count(), l.action_count())) }
+        if k.ctrl && l.nav.view == .Root { l.root_shortcut(if l.nav.selected < l.root.len() && l.root[l.nav.selected].kind == .Thread { .OpenInThreads } else { .RunAsAdministrator }) } else { let _ = l.follow(l.nav.execute(l.count(), l.action_count())) }
         return true
     }
     if k.vk == VK_UP { if clipboard && k.ctrl && k.shift { l.run_clip(.MovePinUp) } else { l.step(false) }; return true }
@@ -963,6 +1133,7 @@ fn Launcher.cancel(mut l: Launcher) {
     if !(l.recording is .None) { l.recording = .None; l.say("Shortcut recording cancelled") }
     else if l.drafting() { l.cancel_draft() }
     else if !(l.editing is .None) { l.editing = .None; l.say("Editing cancelled"); l.sync_input() }
+    else if l.nav.view == .Compose && l.nav.mode == .Search { l.to_projects() }
     else { l.confirming = .None; let _ = l.follow(l.nav.escape()) }
 }
 
@@ -981,7 +1152,12 @@ fn Launcher.on_command(mut l: Launcher, vk: u32, shift: bool) -> bool {
     let selecting = l.input.caret != l.input.anchor
     match l.nav.view {
         .Root => { if vk == 70u32 && shift { l.root_shortcut(.ShowInExplorer); return true } }
-        .Settings => {}
+        .Settings => { if !shift && (vk == 49u32 || vk == 50u32) { l.set_filter((vk - 49u32).to_u64()); return true } }
+        .Threads | .Compose => {}
+        .Time => {
+            if vk == 67u32 && !shift && !selecting { l.run_time(.CopyWeek); return true }
+            if vk == 69u32 && !shift { l.run_time(.Correct); return true }
+        }
         .Clipboard => {
             if shift { return false }
             if vk >= 49u32 && vk <= 54u32 { l.set_filter((vk - 49u32).to_u64()); return true }

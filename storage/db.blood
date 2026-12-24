@@ -37,10 +37,15 @@ pub fn Rows.len(r: Rows) -> u64 { if r.columns == 0u64 { 0u64 } else { r.cells.l
 
 fn sure(code: i32) fails { DbError } { if code != 0i32 { fail DbError { code } } }
 
-pub fn Database.open(path: str) -> Database needs { Sql } fails { DbError } {
+pub fn Database.open(path: str) -> Database needs { Sql } fails { DbError } { open_with(path, 6i32)? }
+
+/// A database of another program, which is not changed.
+pub fn Database.open_read(path: str) -> Database needs { Sql } fails { DbError } { open_with(path, 1i32)? }
+
+fn open_with(path: str, how: i32) -> Database needs { Sql } fails { DbError } {
     let out: [u64; 1] = [0u64]
-    // Read, write and create, and one thread at a time.
-    let code = Sql.open("$path\0", mut out, 32774i32, 0u64)
+    // One thread at a time.
+    let code = Sql.open("$path\0", mut out, 32768i32 | how, 0u64)
     if code != 0i32 { let _ = Sql.close(out[0]); fail DbError { code } }
     let _ = Sql.timeout(out[0], 5000i32)
     Database { handle: out[0] }

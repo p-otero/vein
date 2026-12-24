@@ -40,13 +40,140 @@ fn show_ask(a: Ask) -> str {
         .Hide => "hide", .Launch(id, admin) => "launch $id $admin", .OpenUrl(u) => "url $u", .Paste(id) => "paste $id", .CopyClip(id) => "copy $id"
         .SetLabel(id, t) => "label $id $t", .DeleteClip(id) => "delete $id", .ClearUnpinned => "clear", .SaveSnippet(id, name, text) => "save $id $name $text"
         .AppAlias(id, t) => "alias $id $t", .SearchFiles(q) => "files $q", .LoadPreview(id) => "preview $id", .Capture(_) => "capture", .SetLauncherHotkey(h) => "hotkey ${h.canonical}"
-        .SaveSetting(k, v) => "setting $k $v", .ReleaseFiles => "release", .OpenFile(p) => "open $p", _ => "other"
+        .SaveSetting(k, v) => "setting $k $v", .ReleaseFiles => "release", .OpenFile(p) => "open $p"
+        .StartThread(t) => "thread ${t.project} ${t.message}${if t.image.len() > 0u64 { " +${t.image}" } else { "" }}${if t.worktree { " worktree" } else { "" }}${if t.open { " open" } else { "" }}"
+        .OpenThread(id) => "see $id", .Track(p) => "track $p", .StopTracking => "stop", .Away(remove) => "away $remove", .Install(v) => "install $v", .Restart => "restart", .FeaturesChanged => "features"
+        .ReplaceToday(p, times) => "times $p ${times.len()}", .ForgetProject(p) => "forget $p", .CopyText(t) => "text $t", .LoadThreads => "threads", _ => "other"
     }
+}
+
+fn threads_launcher() -> Launcher {
+    let l = sample_launcher()
+    l.has_threads = true
+    l.index_root()
+    l.show_root(0u64)
+    l.set_threads([Project { id: "p1", title: "vein", folder: "C:\\Desarrollo\\vein" }, Project { id: "p2", title: "Tienda Peña", folder: "C:\\Desarrollo\\web" }, Project { id: "p3", title: "No project", folder: "C:\\Users\\me\\.t3\\scratch" }], [Waiting { thread: "t9", title: "Form", project: "vein", since: 5i64 }])
+    l.asks.clear()
+    l
+}
+
+test "launcher: a line starts a thread in a project" {
+    let l = threads_launcher()
+    assert l.root[0u64].kind == .Waiting && l.on_key(press(VK_ENTER), .None) && l.took("see t9")
+    l.show_root(0u64)
+    l.type_text("t3")
+    assert l.root[0u64].id == "new-thread"
+    l.type_text("t3 pena arregla el icono")
+    // The first word is not the start of any title, so it goes with the message for all of them.
+    assert l.root.len() == 3u64 && l.root[0u64].title == "Start in vein" && l.root[0u64].folder == "pena arregla el icono"
+    l.type_text("t3 TIENDA arregla el icono")
+    assert l.root[0u64].title == "Start in Tienda Peña" && l.root[0u64].folder == "arregla el icono" && l.root.len() == 3u64
+    assert l.on_key(control(VK_ENTER), .None) && l.took("thread p2 arregla el icono open") && l.input.text == ""
+    l.type_text("t3 web")
+    assert l.root.len() == 1u64 && l.root[0u64].kind == .Project && l.on_key(press(VK_ENTER), .None)
+    assert l.nav.view == .Compose && l.project == "p2" && l.writes_draft()
+    assert l.on_key(press(VK_ENTER), .None) && l.status == "Write what you want first" && !l.took("hide")
+    l.draft = Field.of("uno\ndos", true)
+    // Closing and opening again does not lose the message.
+    l.hide()
+    l.show_root(0u64)
+    assert l.nav.view == .Compose && l.draft.text == "uno\ndos" && l.busy()
+    assert l.on_key(press(VK_ESCAPE), .None) && l.nav.view == .Threads && l.message == "uno\ndos" && l.thread_list[l.nav.selected].id == "p2"
+    assert l.on_key(press(VK_ENTER), .None) && l.draft.text == "uno\ndos"
+    l.toggle_actions()
+    assert l.on_key(press(VK_DOWN), .None) && l.on_key(press(VK_DOWN), .None) && l.on_key(press(VK_ENTER), .None) && l.worktree
+    let _ = l.took("")
+    assert l.on_key(press(VK_ENTER), .None) && l.took("thread p2 uno\ndos worktree") && !l.busy() && !l.worktree && l.nav.view == .Root
+    l.thread_failed(NewThread { project: "p2", message: "uno", image: "a.png" }, "No server\nx")
+    assert l.nav.view == .Compose && l.draft.text == "uno" && l.image == "a.png" && l.status.ends_with(": No server")
+}
+
+test "launcher: a capture goes with a message for the last project" {
+    let l = threads_launcher()
+    l.settings.project = "p2"
+    l.compose_with("C:\\a.png", 7u64)
+    assert l.project == "p2" && l.nav.view == .Compose && l.composing()
+    l.draft = Field.of("mira", true)
+    let _ = l.took("")
+    assert l.on_key(press(VK_ENTER), .None) && l.took("thread p2 mira +C:\\a.png") && l.image == ""
+    // Leaving without a message lets go of the picture.
+    l.compose_with("C:\\b.png", 7u64)
+    assert l.on_key(press(VK_ESCAPE), .None) && l.on_key(press(VK_ESCAPE), .None) && l.image == ""
+}
+
+test "launcher: time goes to a project by its name or from its view" {
+    let l = threads_launcher()
+    l.type_text("fichar ve")
+    assert l.root.len() == 2u64 && l.root[0u64].title == "Track vein" && l.root[1u64].title == "New project “ve”"
+    assert l.on_key(press(VK_ENTER), .None) && l.took("track vein")
+    let now = l.time.now
+    l.set_tracking(Tracking { spans: [Span { id: 1i64, project: "vein", from: now - HOUR, to: 0i64 }], names: ["vein"], away_from: now - 40i64 * MINUTE, away_to: now - 10i64 * MINUTE })
+    l.show_root(0u64)
+    assert l.root[0u64].title == "Remove the 30 min you were away" && l.on_key(press(VK_ENTER), .None) && l.took("away true") && l.root[0u64].kind == .Waiting
+    l.type_text("parar")
+    assert l.root[0u64].title == "Stop Tracking vein" && l.on_key(press(VK_ENTER), .None) && l.took("stop")
+    l.show_view(.Time, 0u64)
+    // Without the threads that belong to no project.
+    assert l.time_rows.len() == 2u64 && !l.time_new
+    assert l.on_key(press(VK_DOWN), .None) && l.on_key(press(VK_ENTER), .None) && l.took("track Tienda Peña")
+    assert l.on_key(control(69u32), .None) && l.editing is .Times(_)
+    l.input = Field.of("9:0x", false)
+    assert l.on_key(press(VK_ENTER), .None) && l.editing is .Times(_) && !l.took("times vein 1")
+    l.input = Field.of("0:00-0:00", false)
+    assert l.on_key(press(VK_ESCAPE), .None) && l.editing is .None
+    l.run_time(.Forget)
+    assert !l.took("forget vein")
+    l.run_time(.Forget)
+    assert l.took("forget vein")
+}
+
+test "launcher: a feature that is off leaves the search" {
+    let l = threads_launcher()
+    l.show_view(.Settings, 0u64)
+    l.type_text("clipboard")
+    assert l.setting_rows.len() == 1u64 && l.on_key(press(VK_ENTER), .None) && l.took("setting features-off clipboard") && !l.offers(.Clipboard)
+    l.show_home()
+    l.type_text("clipboard")
+    for r in l.root { assert r.id != "clipboard-history" }
+    l.toggle_feature(.Web)
+    l.show_home()
+    l.type_text("example.com")
+    assert l.root.len() == 0u64
+    l.toggle_feature(.Threads)
+    l.show_home()
+    l.type_text("t3 vein hola")
+    assert l.root.len() == 0u64
+}
+
+test "launcher: one button brings the new version and changes to it" {
+    let l = sample_launcher()
+    l.update = .Checking
+    l.set_update("9.1.0", "")
+    l.type_text("update")
+    assert l.root[0u64].title == "Update Vein to 9.1.0" && l.on_key(press(VK_ENTER), .None) && l.took("install 9.1.0")
+    l.set_progress(40u64)
+    assert l.update is .Downloading(_, 40u64) && !l.set_installed("no network") && l.update is .Available(_) && l.status == "Could not update: no network"
+    l.install_update()
+    assert l.set_installed("") && l.update is .Ready(_)
+    l.set_replaced("busy")
+    l.install_update()
+    // Not in the middle of a recording.
+    l.set_filming(true)
+    assert !l.set_installed("")
+    let _ = l.took("")
+    l.install_update()
+    assert !l.took("restart")
+    l.set_filming(false)
+    l.install_update()
+    assert l.took("restart")
+    l.updates_itself = false
+    l.install_update()
+    assert l.took("url https://github.com/p-otero/vein/releases/tag/v9.1.0")
 }
 
 test "launcher: root search ranks commands, applications and the web" {
     let l = sample_launcher()
-    assert l.root[0u64].id == "calc" && l.root.len() == 11u64
+    assert l.root[0u64].id == "calc" && l.root.len() == 12u64
     l.type_text("clip")
     assert l.root[0u64].id == "clipboard-history" && l.root[l.root.len() - 1u64].kind == .WebPage
     l.type_text("vsc")
@@ -109,6 +236,7 @@ test "launcher: snippets, files, settings and shortcuts" {
     l.set_files("inf", [FileEntry { path: "C:\\a\\informe.pdf", is_folder: false, modified: 1i64 }], "")
     assert l.took("open C:\\a\\informe.pdf")
     l.show_view(.Settings, 0u64)
+    assert l.setting_rows[0u64] is .Feature(_) && l.on_key(control(49u32), .None) && l.setting_rows[0u64] is .Shortcut
     assert l.on_key(press(VK_DOWN), .None) && l.on_key(press(VK_ENTER), .None) && l.settings.engine == 1u64 && l.took("setting search-engine DuckDuckGo")
     assert l.on_key(press(VK_UP), .None) && l.on_key(press(VK_ENTER), .None) && l.recording is .Launcher
     assert l.on_key(press(65u32), .None) && l.status.starts_with("Use at least")

@@ -1,0 +1,85 @@
+/// The time of each project in the database. A stretch without an end is the one running, so it
+/// goes on when Vein or the PC restart.
+namespace vein
+
+const TIME_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS time_spans (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project TEXT NOT NULL,
+  started_at INTEGER NOT NULL,
+  ended_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_time_spans ON time_spans(started_at);
+"""
+
+/// The spans since `from`, and the names of every project.
+pub fn load_tracking(mut db: Database, from: i64) -> Tracking needs { std.sys.Fs, Sql } fails { DbError } {
+    let found = Tracking {}
+    let rows = db.query("SELECT id, project, started_at, ended_at FROM time_spans WHERE ended_at IS NULL OR ended_at > ?1 ORDER BY started_at, id", [n(from)])?
+    for r in 0u64..rows.len() { found.spans.push(Span { id: cell_int(rows, r, 0u64), project: cell_text(rows, r, 1u64), from: cell_int(rows, r, 2u64), to: cell_int(rows, r, 3u64) }) }
+    let names = db.query("SELECT project FROM time_spans GROUP BY project ORDER BY MAX(started_at) DESC, project", [])?
+    for r in 0u64..names.len() { found.names.push(cell_text(names, r, 0u64)) }
+    found
+}
+
+/// Only one project runs at a time: starting one stops the other.
+pub fn start_time(mut db: Database, project: str, now: i64) needs { std.sys.Fs, Sql } fails { DbError } {
+    db.exec("BEGIN")?
+    errdefer rollback(mut db)
+    stop_time(mut db, now)?
+    let _ = db.query("INSERT INTO time_spans (project, started_at) VALUES (?1, ?2)", [t(project), n(now)])?
+    db.exec("COMMIT")?
+}
+
+pub fn stop_time(mut db: Database, now: i64) needs { std.sys.Fs, Sql } fails { DbError } {
+    let _ = db.query("UPDATE time_spans SET ended_at = MAX(started_at + 1, ?1) WHERE ended_at IS NULL", [n(now)])?
+}
+
+/// Take a time away out of what is running, which goes on from its end.
+pub fn remove_time(mut db: Database, from: i64, to: i64) needs { std.sys.Fs, Sql } fails { DbError } {
+    db.exec("BEGIN")?
+    errdefer rollback(mut db)
+    let _ = db.query("INSERT INTO time_spans (project, started_at, ended_at) SELECT project, started_at, ?1 FROM time_spans WHERE ended_at IS NULL AND started_at < ?1", [n(from)])?
+    let _ = db.query("UPDATE time_spans SET started_at = ?1 WHERE ended_at IS NULL AND started_at < ?1", [n(to)])?
+    db.exec("COMMIT")?
+}
+
+/// Put `times` in the place of what a project has since `today`. An end of zero is still running.
+pub fn replace_times(mut db: Database, project: str, today: i64, times: Vec<(i64, i64)>) needs { std.sys.Fs, Sql } fails { DbError } {
+    db.exec("BEGIN")?
+    errdefer rollback(mut db)
+    let _ = db.query("DELETE FROM time_spans WHERE project = ?1 AND started_at >= ?2", [t(project), n(today)])?
+    for one in times { let _ = db.query("INSERT INTO time_spans (project, started_at, ended_at) VALUES (?1, ?2, ?3)", [t(project), n(one.0), if one.1 == 0i64 { .Null } else { n(one.1) }])? }
+    db.exec("COMMIT")?
+}
+
+pub fn forget_project(mut db: Database, project: str) needs { std.sys.Fs, Sql } fails { DbError } {
+    let _ = db.query("DELETE FROM time_spans WHERE project = ?1", [t(project)])?
+}
+
+fn exercise_time(mut db: Database) needs { std.sys.Fs, Sql, std.test.Asserts } fails { DbError } {
+    start_time(mut db, "vein", 1000i64)?
+    start_time(mut db, "web", 5000i64)?
+    let a = load_tracking(mut db, 0i64)?
+    assert a.spans.len() == 2u64 && a.spans[0u64].to == 5000i64 && a.runs("web") && a.names[0u64] == "web"
+    remove_time(mut db, 6000i64, 9000i64)?
+    let b = load_tracking(mut db, 0i64)?
+    assert b.total("web", 0i64, 10000i64, 10000i64) == 2000i64 && b.running() is .Some(_)
+    stop_time(mut db, 12000i64)?
+    replace_times(mut db, "web", 5500i64, [(7000i64, 8000i64), (9000i64, 0i64)])?
+    let c = load_tracking(mut db, 5500i64)?
+    assert c.total("web", 0i64, 10000i64, 10000i64) == 3000i64 && c.spans.len() == 3u64
+    forget_project(mut db, "web")?
+    let d = load_tracking(mut db, 0i64)?
+    assert d.names.len() == 1u64 && d.running() is .None
+}
+
+test "time: spans start, stop, change and lose the time away" {
+    provide { std.sys.Host, Sql } {
+        let dir = std.r#test.TempDir.with_prefix("vtm")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = open_store(dir.join("a.db")?)?
+        defer Database.close(db)
+        exercise_time(mut db)?
+    }
+}

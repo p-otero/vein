@@ -369,14 +369,14 @@ fn introduce(h: u64, w: u64, l: i64) -> i64 needs { Win, Mem, Uia } {
 }
 
 fn act_id(a: Act) -> u64 {
-    match a { .Row(i) => ROW_ID + i, .Action(i) => ACTION_ID + i, .Filter(i) => FILTER_ID + i, .Query => 2u64, .Draft => 3u64, .Actions => 10u64, .SaveDraft => 11u64, .NewSnippet => 12u64, .Download => 13u64, .None => 0u64 }
+    match a { .Row(i) => ROW_ID + i, .Action(i) => ACTION_ID + i, .Filter(i) => FILTER_ID + i, .Query => 2u64, .Draft => 3u64, .Actions => 10u64, .SaveDraft => 11u64, .NewSnippet => 12u64, .Download => 13u64, .Gear => 14u64, .Tracking => 15u64, .ChangeProject => 16u64, .None => 0u64 }
 }
 
 pub fn act_from(id: u64) -> Act {
     if id >= ACTION_ID { return .Action(id - ACTION_ID) }
     if id >= ROW_ID { return .Row(id - ROW_ID) }
     if id >= FILTER_ID { return .Filter(id - FILTER_ID) }
-    match id { 2u64 => .Query, 3u64 => .Draft, 10u64 => .Actions, 11u64 => .SaveDraft, 12u64 => .NewSnippet, 13u64 => .Download, _ => .None }
+    match id { 2u64 => .Query, 3u64 => .Draft, 10u64 => .Actions, 11u64 => .SaveDraft, 12u64 => .NewSnippet, 13u64 => .Download, 14u64 => .Gear, 15u64 => .Tracking, 16u64 => .ChangeProject, _ => .None }
 }
 
 /// The things in the window, each one after the one it is in.
