@@ -16,7 +16,7 @@ pub struct CommandDef { id: CommandId, key: str, name: str, target: Target, word
 pub fn commands() -> Vec<CommandDef> {
     [
         CommandDef { id: .AnnotateArea, key: "annotate-area", name: "Screenshot and Annotate", target: .Capture(.Annotate) }
-        CommandDef { id: .CaptureArea, key: "capture-area", name: "Screenshot Area", target: .Capture(.Copy) }
+        CommandDef { id: .CaptureArea, key: "capture-area", name: "Capture", target: .Capture(.Copy), words: ["captura", "screenshot"] }
         CommandDef { id: .CaptureScroll, key: "capture-scroll", name: "Scrolling Screenshot", target: .Capture(.Scroll) }
         CommandDef { id: .CaptureText, key: "capture-text", name: "Copy Text from Screen", target: .Capture(.Text) }
         CommandDef { id: .ClipboardHistory, key: "clipboard-history", name: "Clipboard History", target: .View(.Clipboard) }
@@ -410,13 +410,14 @@ fn encoded(text: str) -> str {
 
 // ---- Settings, snippets and files ----
 
-@derive(Copy, Eq) pub enum SettingAction { ChangeShortcut, ResetShortcut, SearchWith(u64), TurnUpdatesOn, TurnUpdatesOff, CheckNow, Install, OpenDownload, RecordAgain, TurnOn(Feature), TurnOff(Feature) }
+@derive(Copy, Eq) pub enum SettingAction { ChangeShortcut, ResetShortcut, SearchWith(u64), CaptureWith(CaptureKind), TurnUpdatesOn, TurnUpdatesOff, CheckNow, Install, OpenDownload, RecordAgain, TurnOn(Feature), TurnOff(Feature) }
 
 pub fn SettingAction.label(a: SettingAction) -> str {
     match a {
         .ChangeShortcut => "Change Shortcut"
         .ResetShortcut => "Reset to Alt+Space"
         .SearchWith(i) => "Use ${ENGINES[i]}"
+        .CaptureWith(k) => "Start With ${capture_name(k)}"
         .TurnUpdatesOn => "Turn On"
         .TurnUpdatesOff => "Turn Off"
         .CheckNow => "Check Now"

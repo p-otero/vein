@@ -119,7 +119,6 @@ fn shot_now() -> Shot needs { Win, Desk } {
 
 /// A capture that is open.
 pub struct Overlay {
-    kind: CaptureKind
     window: u64 = 0u64
     s: Session
     shot: Shot
@@ -138,20 +137,22 @@ fn lend_font() -> u64 needs { Desk } {
     Desk.add_font(medium.view_of(), medium.len().to_u32(), 0u64, mut count)
 }
 
-/// Open a capture. `closing` is a window that has just closed and must not appear in it.
-pub fn open_overlay(kind: CaptureKind, closing: bool, sends: bool) -> Option<Overlay> needs { Win, Mem, Ocr, Display, Desk } {
+/// Open a capture of a `kind`, which the user can change for another of `kinds`. `closing` is a window that has just closed and must not appear in it.
+pub fn open_overlay(kind: CaptureKind, move kinds: Vec<CaptureKind>, closing: bool, sends: bool) -> Option<Overlay> needs { Win, Mem, Ocr, Display, Desk } {
     // The window is gone from the screen once Windows has composed it again.
     if closing { let _ = Desk.compose(); let _ = Desk.compose() }
     let hdr = Helper {}
-    let has_hdr = kind != .Scroll && kind != .Record && hdr_screens().len() > 0u64 && hdr.start(HDR_ARGUMENT)
+    let has_hdr = (kinds.contains(.Copy) || (kind != .Scroll && kind != .Record)) && hdr_screens().len() > 0u64 && hdr.start(HDR_ARGUMENT)
     let shot = shot_now()
     if shot.px.len() == 0u64 { hdr.stop(); return .None }
     let screens = screens_now()
     let windows = windows_now(screens, shot.area)
     let o = Overlay {
-        kind, s: Session { screens: move screens, windows: move windows, annotate: kind == .Annotate, sends }, shot: move shot
+        s: Session { screens: move screens, windows: move windows, kind, kinds: move kinds, sends }, shot: move shot
         font: lend_font(), hdr: move hdr, ready: !has_hdr, previous: Win.foreground()
     }
+    let p: [i32; 2] = [0i32, 0i32]
+    if Win.cursor_place(mut p) != 0i32 { o.s.point(Spot { x: p[0], y: p[1] }) }
     let z = o.shot.area
     o.window = Win.create(0x88u32, wide(CLASS_NAME).view_of(), wide("Vein capture").view_of(), 0x80000000u32, z.left, z.top, z.width(), z.height(), 0u64, 0u64, Win.module(0u64), 0u64)
     // Fading in would only delay the selection.
@@ -222,7 +223,7 @@ pub fn Overlay.close(mut o: Overlay, step: Step) -> Vec<u8> needs { Win, Mem, Oc
     // After sending, the launcher is what comes to the front.
     if step != .Send { let _ = Win.set_foreground(o.previous) }
     let dib: Vec<u8> = []
-    if (step == .Finish || step == .Send) && o.kind != .Scroll && o.kind != .Record {
+    if (step == .Finish || step == .Send) && o.s.kind != .Scroll && o.s.kind != .Record {
         // The picture does not wait long for the second copy.
         let waited: u32 = 0u32
         while o.hdr.process != 0u64 && !o.hdr_copied() && waited < 800u32 { Win.pause(5u32); waited += 5u32 }

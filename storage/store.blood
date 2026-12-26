@@ -44,6 +44,7 @@ pub fn Clip.haystack(c: Clip) -> str {
 
 @derive(Eq) pub struct Hotkey { canonical: str = "", display: str = "" }
 pub fn Hotkey.is_set(h: Hotkey) -> bool { h.canonical.len() > 0u64 }
+pub fn Hotkey.again(h: Hotkey) -> Hotkey { Hotkey { canonical: h.canonical.clone(), display: h.display.clone() } }
 
 pub struct Snippet { id: i64, name: str, text: str, uses: i64 }
 
@@ -51,6 +52,8 @@ pub struct Settings {
     launcher: Hotkey = Hotkey { canonical: "alt+Space", display: "Alt+Space" }
     check_updates: bool = true
     engine: u64 = 0u64
+    /// What Capture starts with.
+    capture: CaptureKind = .Copy
     ignored: Vec<str> = []
     /// The features that are off, one in each bit.
     off: u32 = 0u32
@@ -440,6 +443,7 @@ pub fn load_settings(mut db: Database) -> Settings needs { std.sys.Fs, Sql } fai
     let updates = setting(mut db, "check-updates")?
     s.check_updates = updates.len() == 0u64 || updates == "1"
     s.engine = engine_named(setting(mut db, "search-engine")?)
+    s.capture = capture_keyed(setting(mut db, "capture")?)
     s.off = features_from(setting(mut db, "features-off")?)
     s.project = setting(mut db, "thread-project")?
     let rows = db.query("SELECT name FROM ignored_apps ORDER BY name", [])?

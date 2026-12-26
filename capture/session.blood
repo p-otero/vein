@@ -59,12 +59,21 @@ const MIN_NOTE_WIDTH: i32 = 320i32
 @derive(Copy) pub struct Screen { area: Zone, percent: i32 }
 pub fn Screen.scaled(s: Screen, n: i32) -> i32 { n * s.percent / 100i32 }
 
-/// The buttons under the selection. The first five are the tools.
-@derive(Copy, Eq) pub enum Tap { Arrow, Box, Pen, Text, Redact, Note, Undo, Cancel, Send, Copy }
+/// The buttons under the selection, and the ones that choose what to do with it. The first five
+/// are the tools.
+@derive(Copy, Eq) pub enum Tap { Arrow, Box, Pen, Text, Redact, Note, Undo, Cancel, Send, Copy, Kind(CaptureKind) }
 const TAPS: [Tap; 10] = [.Arrow, .Box, .Pen, .Text, .Redact, .Note, .Undo, .Cancel, .Send, .Copy]
 fn Tap.hint(t: Tap) -> str {
-    match t { .Arrow => "Arrow · A", .Box => "Box · R", .Pen => "Pen · P", .Text => "Text · T", .Redact => "Hide · X", .Note => "Note below the picture · N", .Undo => "Undo · Ctrl+Z", .Cancel => "Cancel · Esc", .Send => "Start a T3 thread with it · S", .Copy => "Copy · Enter" }
+    match t { .Arrow => "Arrow · A", .Box => "Box · R", .Pen => "Pen · P", .Text => "Text · T", .Redact => "Hide · X", .Note => "Note below the picture · N", .Undo => "Undo · Ctrl+Z", .Cancel => "Cancel · Esc", .Send => "Start a T3 thread with it · S", .Copy => "Copy · Enter", .Kind(k) => "${capture_name(k)} · ${capture_place(k) + 1u64}" }
 }
+
+/// What a capture can be for, in the order of the bar and of the keys from `1`.
+pub const KINDS: [CaptureKind; 5] = [.Copy, .Annotate, .Scroll, .Record, .Text]
+pub fn capture_name(k: CaptureKind) -> str { match k { .Copy => "Screenshot", .Annotate => "Annotate", .Scroll => "Scrolling screenshot", .Record => "Record video", .Text => "Copy text" } }
+/// Name under which the one that Capture starts with is stored. It has to stay the same.
+pub fn CaptureKind.key(k: CaptureKind) -> str { match k { .Copy => "screenshot", .Annotate => "annotate", .Scroll => "scroll", .Record => "record", .Text => "text" } }
+pub fn capture_keyed(key: str) -> CaptureKind { for k in KINDS { if k.key() == key { return k } }; CaptureKind.Copy }
+pub fn capture_place(k: CaptureKind) -> u64 { for i in 0u64..KINDS.len() { if KINDS[i] == k { return i } }; 0u64 }
 
 /// Something drawn on the capture: from one place to another, or a trace, or a text.
 pub struct Stroke { tool: Tap, from: Spot, to: Spot, trace: Vec<Spot> = [], text: str = "" }
@@ -78,7 +87,7 @@ fn Stroke.is_click(s: Stroke) -> bool {
 /// What to do after an event.
 @derive(Copy, Eq) pub enum Step { Continue, Cancel, Finish, Send }
 
-/// Where the buttons go, and the text next to them.
+/// Where some buttons go, and the text next to them.
 pub struct Toolbar { area: Zone, hint: Option<Zone>, text: str, screen: Screen, taps: Vec<Tap> }
 pub fn Toolbar.button(t: Toolbar, i: u64) -> Zone {
     let size = t.screen.scaled(BUTTON)
@@ -163,8 +172,11 @@ pub struct Session {
     windows: Vec<Zone>
     /// The window under the pointer, while nothing is selected.
     pointed: Option<Zone> = .None
-    /// Offer the tools instead of finishing with the selection.
-    annotate: bool
+    /// What to do with the selection, and what else the user can choose.
+    kind: CaptureKind
+    kinds: Vec<CaptureKind> = []
+    /// Where the pointer is.
+    at: Spot = Spot { x: 0i32, y: 0i32 }
     /// Whether the picture can go to a thread of T3 Code.
     sends: bool = false
     selection: Option<Zone> = .None
@@ -235,9 +247,30 @@ fn tag_width(text: str, m: Screen) -> i32 {
     m.scaled(n * 7i32 + 20i32)
 }
 
+/// The bar to choose what to capture for, at the top of the screen with the pointer. It is only
+/// there until the selection starts.
+fn Session.kinds_bar(s: Session) -> Option<Toolbar> {
+    if s.kinds.len() < 2u64 || s.selecting is .Some(_) { return .None }
+    let m = s.screens[0u64]
+    for one in s.screens { if one.area.holds(s.at) { m = one } }
+    let gap = m.scaled(SPACE)
+    let padding = m.scaled(BAR_PADDING)
+    let width = m.scaled(BUTTON) * s.kinds.len().to_i32() + padding * 2i32
+    let height = m.scaled(BUTTON) + padding * 2i32
+    let area = sized(m.area.left + (m.area.width() - width) / 2i32, m.area.top + gap * 2i32, width, height)
+    let taps: Vec<Tap> = []
+    for k in s.kinds { taps.push(.Kind(k)) }
+    let text = (s.hover ?? Tap.Kind(s.kind)).hint()
+    let w = tag_width(text, m)
+    .Some(Toolbar { area, hint: .Some(sized(area.left + (width - w) / 2i32, area.bottom + gap / 2i32, w, m.scaled(TAG_HEIGHT))), text, screen: m, taps: move taps })
+}
+
+/// Whether a button shows that it is the one in use.
+pub fn Session.marks(s: Session, tap: Tap) -> bool { match tap { .Kind(k) => s.kind == k, .Note => s.writes_note(), _ => tap == s.tool && !s.writes_note() } }
+
 pub fn Session.toolbar(s: Session) -> Option<Toolbar> {
-    let .Some(selection) = s.selection else { return .None }
-    if !s.annotate || s.selecting is .Some(_) { return .None }
+    let .Some(selection) = s.selection else { return s.kinds_bar() }
+    if s.kind != .Annotate || s.selecting is .Some(_) { return .None }
     let m = s.screen()
     let gap = m.scaled(SPACE)
     let padding = m.scaled(BAR_PADDING)
@@ -285,9 +318,9 @@ pub fn Session.scene(s: Session) -> Scene {
         floating.push(bar.area)
         if bar.hint is .Some(z) { floating.push(z) }
         state = 1u64
-        for i in 0u64..TAPS.len() {
-            if TAPS[i] == s.tool { state += (i + 1u64) * 16u64 }
-            if s.hover is .Some(h) && h == TAPS[i] { state += (i + 1u64) * 256u64 }
+        for i in 0u64..bar.taps.len() {
+            if s.marks(bar.taps[i]) { state += (i + 1u64) * 16u64 }
+            if s.hover is .Some(h) && h == bar.taps[i] { state += (i + 1u64) * 256u64 }
         }
     }
     if s.size_tag() is .Some(tag) { floating.push(tag.0) }
@@ -331,6 +364,7 @@ pub fn Session.press(mut s: Session, at: Spot) -> Step {
 /// `from` is where the button went down.
 pub fn Session.drag(mut s: Session, from: Option<Spot>, to: Spot) {
     s.hover = .None
+    s.at = to
     if s.selecting is .Some(start) {
         // Until the pointer moves it can still be a click on a window.
         let area = spanning(start, to)
@@ -338,8 +372,7 @@ pub fn Session.drag(mut s: Session, from: Option<Spot>, to: Spot) {
         return
     }
     if from is .None {
-        if s.selection is .None { s.point(to) }
-        if s.toolbar() is .Some(bar) { s.hover = bar.at(to) }
+        if s.toolbar() is .Some(bar) && bar.area.holds(to) { s.hover = bar.at(to) } else if s.selection is .None { s.point(to) }
         return
     }
     let changed: Option<Stroke> = .None
@@ -353,7 +386,8 @@ pub fn Session.drag(mut s: Session, from: Option<Spot>, to: Spot) {
 }
 
 /// Offer the window at a position.
-fn Session.point(mut s: Session, at: Spot) {
+pub fn Session.point(mut s: Session, at: Spot) {
+    s.at = at
     s.pointed = .None
     for w in s.windows { if w.holds(at) { s.pointed = .Some(w); return } }
 }
@@ -364,7 +398,7 @@ pub fn Session.release(mut s: Session) -> Step {
         let z = s.lit()
         s.selection = if z.width() >= MIN_SELECTION && z.height() >= MIN_SELECTION { .Some(z) } else { .None }
         s.pointed = .None
-        return if s.selection is .Some(_) && !s.annotate { .Finish } else { .Continue }
+        return if s.selection is .Some(_) && s.kind != .Annotate { .Finish } else { .Continue }
     }
     if !s.is_typing() { s.keep_live() }
     .Continue
@@ -406,6 +440,7 @@ pub fn Session.type_character(mut s: Session, c: u32) -> Step {
         }
         return .Continue
     }
+    if c >= 49u32 && c < 49u32 + KINDS.len().to_u32() && (s.selection is .None || s.selecting is .Some(_)) { return s.click(.Kind(KINDS[(c - 49u32).to_u64()])) }
     match if c >= 65u32 && c <= 90u32 { c + 32u32 } else { c } {
         27u32 => .Cancel
         13u32 | 3u32 => s.confirm()
@@ -442,11 +477,12 @@ pub fn Session.paste(mut s: Session, pasted: str) {
 fn Session.click(mut s: Session, tap: Tap) -> Step {
     s.finish_text()
     match tap {
-        .Note => if s.selection is .Some(_) && s.annotate { s.before = .Some(s.note.clone()) }
+        .Note => if s.selection is .Some(_) && s.kind == .Annotate { s.before = .Some(s.note.clone()) }
         .Undo => if s.shapes.len() > 0u64 { let _ = try s.shapes.pop() }
         .Cancel => return .Cancel
         .Copy => return s.confirm()
         .Send => return if s.sends && s.confirm() == .Finish { .Send } else { .Continue }
+        .Kind(k) => if s.kinds.contains(k) { s.kind = k }
         tool => s.tool = tool
     }
     .Continue
@@ -471,7 +507,7 @@ pub fn Session.cursor(s: Session, at: Spot) -> u64 {
 fn spot(x: i32, y: i32) -> Spot { Spot { x, y } }
 
 fn sample_session(annotate: bool) -> Session {
-    Session { screens: [Screen { area: sized(0i32, 0i32, 1000i32, 800i32), percent: 100i32 }, Screen { area: sized(1000i32, 0i32, 1500i32, 1200i32), percent: 150i32 }], windows: [sized(100i32, 100i32, 300i32, 200i32), sized(0i32, 0i32, 1000i32, 800i32)], annotate }
+    Session { screens: [Screen { area: sized(0i32, 0i32, 1000i32, 800i32), percent: 100i32 }, Screen { area: sized(1000i32, 0i32, 1500i32, 1200i32), percent: 150i32 }], windows: [sized(100i32, 100i32, 300i32, 200i32), sized(0i32, 0i32, 1000i32, 800i32)], kind: if annotate { .Annotate } else { .Copy } }
 }
 
 test "session: a drag selects, a click takes the window, and small moves are clicks" {
@@ -486,6 +522,29 @@ test "session: a drag selects, a click takes the window, and small moves are cli
     t.drag(.Some(spot(500i32, 500i32)), spot(450i32, 400i32))
     assert t.size_tag() is .Some(tag) && tag.1 == "50 × 100"
     assert t.release() == .Finish && t.selection is .Some(z) && z == sized(450i32, 400i32, 50i32, 100i32)
+}
+
+test "session: the bar chooses what to capture for until the selection starts" {
+    let s = sample_session(false)
+    assert s.toolbar() is .None && s.type_character(52u32) == .Continue && s.kind == .Copy
+    s.kinds = [.Copy, .Annotate, .Record]
+    s.drag(.None, spot(1700i32, 600i32))
+    // On the screen with the pointer, in the middle.
+    let .Some(bar) = s.toolbar() else { assert false; return }
+    assert bar.text == "Screenshot · 1" && bar.area.left + bar.area.right == 3500i32 && bar.screen.percent == 150i32
+    let video = spot(bar.button(2u64).left + 3i32, bar.button(2u64).top + 3i32)
+    s.drag(.None, video)
+    assert s.toolbar() is .Some(b) && b.text == "Record video · 4" && s.kind == .Copy
+    assert s.press(video) == .Continue && s.release() == .Continue && s.kind == .Record && s.selection is .None
+    // One that is not offered has no key.
+    assert s.type_character(51u32) == .Continue && s.kind == .Record
+    assert s.type_character(50u32) == .Continue && s.kind == .Annotate
+    let _ = s.press(spot(200i32, 200i32))
+    assert s.toolbar() is .None
+    s.drag(.Some(spot(200i32, 200i32)), spot(600i32, 500i32))
+    assert s.release() == .Continue && s.toolbar() is .Some(b) && b.taps[0u64] == .Arrow
+    // Now the numbers do nothing.
+    assert s.type_character(49u32) == .Continue && s.kind == .Annotate
 }
 
 test "session: shapes, texts, undo and the note" {

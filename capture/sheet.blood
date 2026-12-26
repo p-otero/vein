@@ -295,7 +295,7 @@ fn Sheet.buttons(mut c: Sheet, s: Session, bar: Toolbar) needs { Win } {
             c.letters(m, Spot { x: z.left + z.height() * 17i32 / 16i32, y: z.top + (z.height() - h) / 2i32 }, 0x171717u32)
             z = sized(z.left + z.height() / 5i32, z.top, z.height(), z.height())
         }
-        let selected = if tap == .Note { s.writes_note() } else { tap == s.tool && !s.writes_note() }
+        let selected = s.marks(tap)
         let hovered = if s.hover is .Some(h) { h == tap } else { false }
         let ink = if selected || tap == .Send { 0x171717u32 } else if tap == .Undo && s.shapes.len() == 0u64 { 0x3C3C3Cu32 } else if tap == .Copy || hovered { 0xFAFAFAu32 } else { 0xB1B1B1u32 }
         if selected { c.box(z.grown(-1i32), z.height() / 2i32 - 1i32, 0xE5E5E5u32) } else if hovered && tap != .Send { c.box(z.grown(-1i32), z.height() / 2i32 - 1i32, 0x262626u32) }
@@ -326,6 +326,13 @@ fn button_lines(t: Tap) -> Vec<(i64, i64)> {
         .Cancel => [(6i64, 6i64), (18i64, 18i64), up, (18i64, 6i64), (6i64, 18i64)]
         .Send => [(22i64, 2i64), (15i64, 22i64), (11i64, 13i64), (2i64, 9i64), (22i64, 2i64), (11i64, 13i64)]
         .Copy => [(4i64, 12i64), (9i64, 17i64), (20i64, 6i64)]
+        .Kind(k) => match k {
+            .Copy => [(3i64, 5i64), (21i64, 5i64), (21i64, 19i64), (3i64, 19i64), (3i64, 5i64), up, (8i64, 9i64), (9i64, 10i64), (8i64, 11i64), (7i64, 10i64), (8i64, 9i64), up, (8i64, 19i64), (16i64, 11i64), (21i64, 16i64)]
+            .Annotate => button_lines(.Pen)
+            .Scroll => [(6i64, 3i64), (18i64, 3i64), (18i64, 21i64), (6i64, 21i64), (6i64, 3i64), up, (12i64, 8i64), (12i64, 16i64), up, (9i64, 13i64), (12i64, 16i64), (15i64, 13i64)]
+            .Record => [(2i64, 6i64), (16i64, 6i64), (16i64, 18i64), (2i64, 18i64), (2i64, 6i64), up, (16i64, 11i64), (22i64, 7i64), (22i64, 17i64), (16i64, 13i64)]
+            .Text => [(3i64, 7i64), (3i64, 3i64), (7i64, 3i64), up, (17i64, 3i64), (21i64, 3i64), (21i64, 7i64), up, (21i64, 17i64), (21i64, 21i64), (17i64, 21i64), up, (7i64, 21i64), (3i64, 21i64), (3i64, 17i64), up, (8i64, 8i64), (16i64, 8i64), up, (12i64, 8i64), (12i64, 16i64)]
+        }
     }
 }
 

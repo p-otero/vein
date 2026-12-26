@@ -2,7 +2,6 @@
 /// it only keeps when each part started and ended.
 namespace vein
 
-const DAYS_KEPT: i64 = 14i64
 /// A shorter time with the PC locked is not worth asking about.
 const AWAY_LEAST: i64 = 5i64 * MINUTE
 
@@ -10,7 +9,7 @@ const AWAY_LEAST: i64 = 5i64 * MINUTE
 pub struct Span { id: i64 = 0i64, project: str, from: i64, to: i64 }
 
 pub struct Tracking {
-    /// The ones since the Monday of last week, in order.
+    /// The ones since the start of last month or of last week, in order.
     spans: Vec<Span> = []
     /// Every project with time, the last one first.
     names: Vec<str> = []
@@ -39,6 +38,27 @@ pub fn Moment.monday(m: Moment) -> i64 {
     (day - (day + 3i64) % 7i64) * DAY - m.offset
 }
 
+/// The days that Track Time adds up.
+@derive(Copy, Eq) pub enum Period { Today, Week, LastWeek, Month, LastMonth }
+pub const PERIODS: [Period; 5] = [.Today, .Week, .LastWeek, .Month, .LastMonth]
+pub fn Period.name(p: Period) -> str { match p { .Today => "Today", .Week => "This week", .LastWeek => "Last week", .Month => "This month", .LastMonth => "Last month" } }
+
+/// When a period starts, and how many days it has.
+pub fn Moment.period(m: Moment, p: Period) -> (i64, u64) {
+    let today = div_floor(m.now + m.offset, DAY)
+    let first = today - civil(today).2 + 1i64
+    match p {
+        .Today => (m.today(), 1u64)
+        .Week => (m.monday(), 7u64)
+        .LastWeek => (m.monday() - 7i64 * DAY, 7u64)
+        .Month => (first * DAY - m.offset, civil(first + 32i64 - civil(first + 32i64).2).2.to_u64())
+        .LastMonth => { let days = civil(first - 1i64).2; ((first - days) * DAY - m.offset, days.to_u64()) }
+    }
+}
+
+/// The oldest time that any period needs.
+pub fn Moment.tracked_from(m: Moment) -> i64 { std.num.min(m.period(.LastWeek).0, m.period(.LastMonth).0) }
+
 pub fn Tracking.running(t: Tracking) -> Option<u64> {
     for i in 0u64..t.spans.len() { if t.spans[i].to == 0i64 { return .Some(i) } }
     .None
@@ -61,23 +81,26 @@ pub fn Tracking.total(t: Tracking, project: str, from: i64, to: i64, now: i64) -
 pub fn Tracking.away(t: Tracking) -> i64 { if t.away_from > 0i64 && t.away_to - t.away_from >= AWAY_LEAST && t.running() is .Some(_) { t.away_to - t.away_from } else { 0i64 } }
 
 const WEEK_DAYS: [str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
-pub fn week_day(i: u64) -> str { WEEK_DAYS[i] }
+/// A day of a period: its name in a week, and its number in a month.
+pub fn day_name(i: u64, days: u64) -> str { if days == 7u64 { WEEK_DAYS[i] } else { "${i + 1u64}" } }
 
-/// A week as a table that a spreadsheet takes: a row for each project and a column for each day.
-pub fn Tracking.week_table(t: Tracking, monday: i64, now: i64) -> str {
+/// A period as a table that a spreadsheet takes: a row for each project and a column for each day.
+pub fn Tracking.table(t: Tracking, m: Moment, p: Period) -> str {
+    let (from, days) = m.period(p)
+    let to = from + days.to_i64() * DAY
     let out = std.text.Builder.new()
     out.push_str("Project")
-    for d in 0u64..7u64 { out.push_str("\t${WEEK_DAYS[d]}") }
+    if days > 1u64 { for d in 0u64..days { out.push_str("\t${day_name(d, days)}") } }
     out.push_str("\tTotal")
-    for name in t.names { if t.total(name, monday, monday + 7i64 * DAY, now) >= MINUTE { t.week_row(mut out, name, name, monday, now) } }
-    t.week_row(mut out, "Total", "", monday, now)
+    let rows: Vec<(str, str)> = []
+    for name in t.names { if t.total(name, from, to, m.now) >= MINUTE { rows.push((name.clone(), name.clone())) } }
+    rows.push(("Total", ""))
+    for row in rows {
+        out.push_str("\r\n${row.0}")
+        if days > 1u64 { for d in 0i64..days.to_i64() { out.push_str("\t${hours(t.total(row.1, from + d * DAY, from + (d + 1i64) * DAY, m.now))}") } }
+        out.push_str("\t${hours(t.total(row.1, from, to, m.now))}")
+    }
     out.finish()
-}
-
-fn Tracking.week_row(t: Tracking, mut out: std.text.Builder, title: str, project: str, monday: i64, now: i64) {
-    out.push_str("\r\n$title")
-    for d in 0i64..7i64 { out.push_str("\t${hours(t.total(project, monday + d * DAY, monday + (d + 1i64) * DAY, now))}") }
-    out.push_str("\t${hours(t.total(project, monday, monday + 7i64 * DAY, now))}")
 }
 
 /// The times of a project today, such as `9:00-10:30 12:00-`. Only what started today.
@@ -126,8 +149,8 @@ pub fn parse_times(text: str, m: Moment) -> Result<Vec<(i64, i64)>, str> {
 
 // ---- In the launcher ----
 
-@derive(Copy, Eq) pub enum TimeAction { StartOrStop, Correct, CopyWeek, CopyLastWeek, Forget }
-pub fn time_actions() -> Vec<TimeAction> { [.StartOrStop, .Correct, .CopyWeek, .CopyLastWeek, .Forget] }
+@derive(Copy, Eq) pub enum TimeAction { StartOrStop, Correct, Copy, Forget }
+pub fn time_actions() -> Vec<TimeAction> { [.StartOrStop, .Correct, .Copy, .Forget] }
 
 pub fn Launcher.set_tracking(mut l: Launcher, move t: Tracking) {
     let selected = l.selected_project()
@@ -137,7 +160,22 @@ pub fn Launcher.set_tracking(mut l: Launcher, move t: Tracking) {
     if l.tracking.running() is .Some(i) { if l.tracking.spans[i].id != before { selected = l.tracking.spans[i].project.clone() } }
     l.index_root()
     if l.nav.view == .Root { l.collect_root() }
-    if l.nav.view == .Time { l.collect_time(); for i in 0u64..l.time_rows.len() { if l.time_rows[i] == selected { l.nav.selected = i } } }
+    if l.nav.view == .Time { l.collect_time_at(selected) }
+}
+
+/// Show the projects again with one of them selected.
+fn Launcher.collect_time_at(mut l: Launcher, project: str) {
+    l.collect_time()
+    for i in 0u64..l.time_rows.len() { if l.time_rows[i] == project { l.nav.selected = i } }
+}
+
+/// The period that Track Time shows.
+pub fn Launcher.period(l: Launcher) -> Period { PERIODS[std.num.min(l.filter, PERIODS.len() - 1u64)] }
+
+/// Time of a project in the period shown.
+pub fn Launcher.period_total(l: Launcher, project: str) -> i64 {
+    let (from, days) = l.time.period(l.period())
+    l.tracking.total(project, from, from + days.to_i64() * DAY, l.time.now)
 }
 
 /// The projects that time can go to: the ones with time, and then the ones of T3 Code.
@@ -168,6 +206,15 @@ fn Launcher.time_matches(mut l: Launcher, text: str) -> (Vec<str>, bool) {
 fn Launcher.collect_time(mut l: Launcher) {
     let text = l.nav.text().trim()
     let (found, exact) = l.time_matches(text)
+    // Today is for choosing what to track, and the others for seeing where the time went.
+    if l.period() != .Today {
+        let keys: Vec<(i64, u64)> = []
+        for i in 0u64..found.len() { keys.push((0i64 - l.period_total(found[i]), i)) }
+        keys.sort()
+        let sorted: Vec<str> = []
+        for k in keys { sorted.push(found[k.1].clone()) }
+        found = move sorted
+    }
     l.time_rows = move found
     l.time_new = !exact
     if !exact { l.time_rows.push(move text) }
@@ -199,7 +246,6 @@ pub fn Launcher.time_verb(l: Launcher) -> str { if l.tracking.runs(l.selected_pr
 
 pub fn Launcher.run_time(mut l: Launcher, a: TimeAction) {
     let project = l.selected_project()
-    let monday = l.time.monday()
     if a is .Forget && l.confirming != .ForgetProject {
         l.confirming = .ForgetProject
         l.status = "Press it again to delete all the time of $project"
@@ -215,8 +261,7 @@ pub fn Launcher.run_time(mut l: Launcher, a: TimeAction) {
             l.edit(.Times(project.clone()), times)
             l.status = "Times of $project today, such as 9:00-10:30 12:00-"
         }
-        .CopyWeek => { l.ask(.CopyText(l.tracking.week_table(monday, l.time.now))); l.say("Copied this week") }
-        .CopyLastWeek => { l.ask(.CopyText(l.tracking.week_table(monday - 7i64 * DAY, l.time.now))); l.say("Copied last week") }
+        .Copy => { l.ask(.CopyText(l.tracking.table(l.time, l.period()))); l.say("Copied · ${l.period().name()}") }
         .Forget => { l.status = "Deleted the time of $project"; l.ask(.ForgetProject(move project)) }
     }
 }
@@ -247,14 +292,28 @@ test "tracking: totals, weeks and the time of a day" {
     ] }
     assert t.runs("vein") && !t.runs("web") && t.total("web", m.today(), m.now, m.now) == HOUR && hours(t.total("", m.monday(), m.now, m.now)) == "4:30"
     assert clock(3909000i64) == "1:05:09" && hours(-5i64) == "0:00"
-    let table = t.week_table(m.monday(), m.now)
+    let table = t.table(m, .Week)
     assert table.contains("\r\nvein\t0:00\t0:00\t0:00\t1:30\t0:00\t0:00\t0:00\t1:30") && table.ends_with("\r\nTotal\t1:00\t0:00\t1:00\t2:30\t0:00\t0:00\t0:00\t4:30")
+    assert t.table(m, .Today) == "Project\tTotal\r\nvein\t1:30\r\nweb\t1:00\r\nTotal\t2:30"
     assert t.today_text("vein", m) == "10:30-" && t.today_text("web", m) == ""
     t.away_from = m.now - 4i64 * MINUTE
     t.away_to = m.now
     assert t.away() == 0i64
     t.away_from = m.now - 42i64 * MINUTE
     assert t.away() == 42i64 * MINUTE
+}
+
+test "tracking: weeks and months start on their first day" {
+    let day = 1798110000000i64 + HOUR
+    let m = Moment { now: 1798110000000i64, offset: HOUR }
+    assert m.period(.LastWeek) == (m.monday() - 7i64 * DAY, 7u64)
+    assert date_of((m.period(.Month).0 + HOUR) / DAY) == "2026-12-01" && m.period(.Month).1 == 31u64
+    assert date_of((m.period(.LastMonth).0 + HOUR) / DAY) == "2026-11-01" && m.period(.LastMonth).1 == 30u64 && m.tracked_from() == m.period(.LastMonth).0
+    // Friday 2027-01-01: last month is of another year. Monday 2027-03-01: last week starts later.
+    let january = Moment { now: day + 8i64 * DAY, offset: 0i64 }
+    assert date_of(january.period(.LastMonth).0 / DAY) == "2026-12-01" && january.period(.Month) == (january.today(), 31u64)
+    let march = Moment { now: day + 67i64 * DAY, offset: 0i64 }
+    assert march.period(.Month).0 == march.today() && march.period(.LastMonth).1 == 28u64 && march.tracked_from() == march.today() - 28i64 * DAY
 }
 
 test "tracking: the times that the user writes" {

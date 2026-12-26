@@ -1,6 +1,6 @@
 param(
     [string]$Blood = $(if ($env:BLOOD_BIN) { $env:BLOOD_BIN } else { "blood" }),
-    [string]$Version = "0.2.1"
+    [string]$Version = "0.2.2"
 )
 
 $ErrorActionPreference = "Stop"

@@ -3,7 +3,7 @@
 /// It touches neither Windows nor the disk. What has to happen outside goes to `asks`, in order.
 namespace vein
 
-pub const VERSION: str = "0.2.1"
+pub const VERSION: str = "0.2.2"
 const CLIP_LIMIT: u64 = 500u64
 const ROOT_LIMIT: u64 = 100u64
 const ICON_PREFETCH: u64 = 32u64
@@ -45,12 +45,13 @@ pub struct RootItem {
 /// What only happens when it is asked for twice in a row.
 @derive(Copy, Eq) pub enum Confirming { None, ClearUnpinned, DeleteSnippet, DiscardDraft, ForgetProject }
 
-pub enum SettingRow { Shortcut, SearchEngine, UpdateChecks, Version, IgnoredApp(str), Feature(Feature) }
+pub enum SettingRow { Shortcut, SearchEngine, Capture, UpdateChecks, Version, IgnoredApp(str), Feature(Feature) }
 
 pub fn SettingRow.title(r: SettingRow) -> str {
     match r {
         .Shortcut => "Shortcut to Open Vein"
         .SearchEngine => "Search the Web With"
+        .Capture => "Capture Starts With"
         .UpdateChecks => "Look for New Versions"
         .Version => "Version"
         .IgnoredApp(name) => name.clone()
@@ -62,7 +63,7 @@ pub fn SettingRow.title(r: SettingRow) -> str {
 @derive(Eq) pub enum Update { Unknown, Checking, Latest, Available(str), Downloading(str, u64), Ready(str), Failed(str) }
 
 fn SettingRow.again(r: SettingRow) -> SettingRow {
-    match r { .Shortcut => .Shortcut, .SearchEngine => .SearchEngine, .UpdateChecks => .UpdateChecks, .Version => .Version, .IgnoredApp(n) => .IgnoredApp(n.clone()), .Feature(f) => .Feature(f) }
+    match r { .Shortcut => .Shortcut, .SearchEngine => .SearchEngine, .Capture => .Capture, .UpdateChecks => .UpdateChecks, .Version => .Version, .IgnoredApp(n) => .IgnoredApp(n.clone()), .Feature(f) => .Feature(f) }
 }
 
 @derive(Eq) pub enum FileSearch {
@@ -179,6 +180,8 @@ pub struct Launcher {
     indexing: bool
     icons: Icons = Icons {}
     recording: Recording = .None
+    /// The shortcut just pressed, when something else has it and the user has not said to replace it.
+    taking: Hotkey = Hotkey {}
     editing: Editing = .None
     confirming: Confirming = .None
     time: Moment
@@ -426,9 +429,9 @@ fn Launcher.index_root(mut l: Launcher) {
         if !l.offers_command(id) && !(id == .RecordScreen && l.filming) { continue }
         if (id == .StopTracking && running.len() == 0u64) || (id == .UpdateVein && new_version.len() == 0u64) { continue }
         let words = std.text.join(defs[i].words, " ")
-        let extra = if defs[i].id == .CaptureText { " capture OCR" } else if defs[i].id == .CaptureScroll { " capture scroll long" } else if defs[i].id == .RecordScreen { " capture video film start stop" } else if defs[i].target is .Capture(_) { " capture" } else { "" }
+        let extra = if defs[i].id == .CaptureText { " capture OCR" } else if defs[i].id == .CaptureArea { " area picture video" } else if defs[i].id == .CaptureScroll { " capture scroll long" } else if defs[i].id == .RecordScreen { " capture video film start stop" } else if defs[i].target is .Capture(_) { " capture" } else { "" }
         let name = if id == .RecordScreen && l.filming { "Stop Recording" } else if id == .StopTracking { "Stop Tracking $running" } else if id == .UpdateVein { "Update Vein to $new_version" } else { defs[i].name.clone() }
-        hays.push("$name Vein command$extra $words ${l.commands[i].alias}")
+        hays.push("$name $words Vein command$extra ${l.commands[i].alias}")
         items.push(RootItem { kind: .Command, id: defs[i].key.clone(), title: move name, alias: l.commands[i].alias.clone(), word: if defs[i].words.len() > 0u64 { defs[i].words[0u64].clone() } else { "" }, uses: l.commands[i].uses, used: l.commands[i].used })
     }
     for a in l.apps {
@@ -481,6 +484,7 @@ fn Launcher.collect_root(mut l: Launcher) {
     if query.len() == 0u64 {
         for i in 0u64..l.root_all.len() {
             let r: view RootItem = l.root_all[i]
+            if r.kind == .Command && l.inside_capture(commands()[command_at(r.id)].id) { continue }
             keys.push(RootKey { a: 0i64 - r.frecency(), b: if r.kind == .Command { 0i64 } else { 1i64 }, place: 0u64, title: r.title.clone(), at: i })
         }
     } else {
@@ -491,10 +495,11 @@ fn Launcher.collect_root(mut l: Launcher) {
         for place in 0u64..ranked.len() {
             let r: view RootItem = l.root_all[ranked[place]]
             let less: i64 = 0i64
-            if (r.alias.len() > 0u64 && std.text.lower(r.alias) == lower) || (r.kind == .Command && commands()[command_at(r.id)].words.contains(lower)) { less += 1000000i64 }
+            let exact = false
+            if (r.alias.len() > 0u64 && std.text.lower(r.alias) == lower) || (r.kind == .Command && commands()[command_at(r.id)].words.contains(lower)) { exact = true }
             if std.text.lower(r.title).starts_with(lower) { less += 2i64 }
             if r.used > 0i64 { less += std.num.min(r.uses / 4i64, 2i64) }
-            keys.push(RootKey { a: std.num.max(place.to_i64() - less, 0i64), b: 0i64 - r.frecency(), place, title: "", at: ranked[place] })
+            keys.push(RootKey { a: if exact { -1i64 } else { std.num.max(place.to_i64() - less, 0i64) }, b: 0i64 - r.frecency(), place, title: "", at: ranked[place] })
         }
     }
     keys.sort()
@@ -505,6 +510,17 @@ fn Launcher.collect_root(mut l: Launcher) {
     l.root = move found
     l.nav.clamp(l.root.len())
     l.want_icons()
+}
+
+/// What a command that captures starts with. The plain one follows the settings.
+pub fn Launcher.capture_kind(l: Launcher, k: CaptureKind) -> CaptureKind {
+    if k != .Copy { return k }
+    if l.settings.capture == .Record && (l.filming || !l.offers(.Recording)) { .Copy } else { l.settings.capture }
+}
+
+/// Whether the bar of Capture already offers a command. Then it only appears when it is searched.
+fn Launcher.inside_capture(l: Launcher, c: CommandId) -> bool {
+    match c { .AnnotateArea | .CaptureScroll | .CaptureText => true, .RecordScreen => l.offers(.Screenshots) && !l.filming, _ => false }
 }
 
 /// Ask for the icons of the first rows and of those around the selection.
@@ -556,7 +572,7 @@ fn Launcher.collect_settings(mut l: Launcher) {
     let rows: Vec<SettingRow> = []
     // Words look in both pages.
     if l.filter == 0u64 || query.len() > 0u64 {
-        rows = [.Shortcut, .SearchEngine, .UpdateChecks, .Version]
+        rows = [.Shortcut, .SearchEngine, .Capture, .UpdateChecks, .Version]
         for app in l.settings.ignored { rows.push(.IgnoredApp(app.clone())) }
     }
     if l.filter == 1u64 || query.len() > 0u64 { for f in FEATURES { rows.push(.Feature(f)) } }
@@ -671,6 +687,15 @@ pub fn Launcher.actions_of_setting(l: Launcher) -> Vec<SettingAction> {
             for i in 0u64..4u64 { if i != l.settings.engine { others.push(.SearchWith(i)) } }
             others
         }
+        // From the one after it, so `Enter` goes through all of them.
+        .Capture => {
+            let others: Vec<SettingAction> = []
+            for i in 1u64..KINDS.len() {
+                let k = KINDS[(capture_place(l.settings.capture) + i) % KINDS.len()]
+                if k != .Record || l.offers(.Recording) { others.push(.CaptureWith(k)) }
+            }
+            others
+        }
         .UpdateChecks => if l.settings.check_updates { [.TurnUpdatesOff] } else { [.TurnUpdatesOn] }
         .Version => if l.update is .Available(_) || l.update is .Ready(_) { if l.updates_itself { [.Install, .OpenDownload, .CheckNow] } else { [.OpenDownload, .CheckNow] } } else { [.CheckNow] }
         .IgnoredApp(_) => [.RecordAgain]
@@ -724,9 +749,10 @@ pub fn Launcher.on_query(mut l: Launcher) {
 pub fn Launcher.set_filter(mut l: Launcher, filter: u64) {
     l.filter = filter
     l.nav.close_actions()
+    let project = l.selected_project()
     l.nav.selected = 0u64
     l.scroll = 0.0
-    if l.nav.view == .Settings { l.collect_settings() } else { l.collect_clips() }
+    if l.nav.view == .Time { l.collect_time_at(project) } else if l.nav.view == .Settings { l.collect_settings() } else { l.collect_clips() }
 }
 
 /// Select a row without running it.
@@ -824,7 +850,7 @@ fn Launcher.open_row(mut l: Launcher, row: RootItem) {
             let target = commands()[command_at(id)].target
             let updates = id == "update-vein"
             l.ask(.CommandUsed(move id))
-            match target { .View(v) => l.go_to(v), .Capture(k) => { l.hide(); l.ask(.Capture(k)) }, .Do => if updates { l.install_update() } else { l.stop_tracking() } }
+            match target { .View(v) => l.go_to(v), .Capture(k) => { let kind = l.capture_kind(k); l.hide(); l.ask(.Capture(kind)) }, .Do => if updates { l.install_update() } else { l.stop_tracking() } }
         }
     }
 }
@@ -901,6 +927,7 @@ fn Launcher.run_setting(mut l: Launcher, i: u64) {
         .ChangeShortcut => l.record(.Launcher)
         .ResetShortcut => l.ask(.SetLauncherHotkey(Settings {}.launcher))
         .SearchWith(engine) => { l.settings.engine = engine; l.ask(.SaveSetting("search-engine", ENGINES[engine])) }
+        .CaptureWith(k) => { l.settings.capture = k; l.ask(.SaveSetting("capture", k.key())); l.status = "Capture starts with ${capture_name(k)}" }
         .TurnUpdatesOn => { l.save_checks(true); l.check_update() }
         .TurnUpdatesOff => { l.update = .Unknown; l.save_checks(false) }
         .CheckNow => l.check_update()
@@ -1042,7 +1069,44 @@ fn Launcher.save_alias(mut l: Launcher, kind: RootKind, id: str, alias: str) {
 
 fn Launcher.record(mut l: Launcher, move owner: Recording) {
     l.recording = move owner
+    l.taking = Hotkey {}
     l.say("Press the new global shortcut · Esc cancels")
+}
+
+/// What has a shortcut in Vein. The ones of the features that are off are free.
+fn Launcher.owner_of(l: Launcher, canonical: str) -> Recording {
+    if l.settings.launcher.canonical == canonical { return .Launcher }
+    let defs = commands()
+    for i in 0u64..defs.len() { if l.commands[i].hotkey.canonical == canonical && l.offers_command(defs[i].id) { return .Item(.Command, defs[i].key.clone()) } }
+    for a in l.apps { if a.hotkey.canonical == canonical { return .Item(.Application, a.id.clone()) } }
+    .None
+}
+
+/// The shortcut pressed while one is being recorded. One in use is only replaced when the user
+/// says so, with `Enter` or by pressing it again.
+pub fn Launcher.choose_hotkey(mut l: Launcher, h: Hotkey) {
+    let owner = l.owner_of(h.canonical)
+    if owner == l.recording { l.recording = .None; l.status = "${h.display} was already its shortcut"; return }
+    match owner {
+        // Nothing else would open the window.
+        .Launcher => { l.taking = Hotkey {}; l.status = "${h.display} opens Vein · change that one first in Settings"; return }
+        .Item(kind, id) => {
+            if l.taking.canonical != h.canonical {
+                l.taking = h.again()
+                let name: str = if kind == .Command { commands()[command_at(id)].name.clone() } else if l.app_at(id) is .Some(i) { l.apps[i].name.clone() } else { id.clone() }
+                l.status = "${h.display} belongs to $name · Enter replaces it"
+                return
+            }
+            l.asks.push(.ClearItemHotkey(kind, id.clone()))
+        }
+        .None => {}
+    }
+    l.taking = Hotkey {}
+    match l.recording {
+        .Launcher => l.asks.push(.SetLauncherHotkey(h.again()))
+        .Item(kind, id) => l.asks.push(.SetItemHotkey(kind, id.clone(), h.again()))
+        .None => {}
+    }
 }
 
 /// Open the editor, with a snippet to change or empty for a new one.
@@ -1097,14 +1161,9 @@ fn Launcher.close_editor(mut l: Launcher) {
 pub fn Launcher.on_key(mut l: Launcher, k: Key, hotkey: Option<Hotkey>) -> bool {
     if k.vk == VK_ESCAPE { l.cancel(); return true }
     if !(l.recording is .None) {
-        if hotkey is .Some(h) {
-            let chosen = Hotkey { canonical: h.canonical.clone(), display: h.display.clone() }
-            match l.recording {
-                .Launcher => l.asks.push(.SetLauncherHotkey(move chosen))
-                .Item(kind, id) => l.asks.push(.SetItemHotkey(kind, id.clone(), move chosen))
-                .None => {}
-            }
-        } else { l.say("Use at least one modifier plus another key") }
+        if hotkey is .Some(h) { l.choose_hotkey(h) }
+        else if k.vk == VK_ENTER && l.taking.is_set() { l.choose_hotkey(l.taking.again()) }
+        else { l.say("Use at least one modifier plus another key") }
         return true
     }
     if l.drafting() { return l.on_editor_key(k) }
@@ -1155,7 +1214,8 @@ fn Launcher.on_command(mut l: Launcher, vk: u32, shift: bool) -> bool {
         .Settings => { if !shift && (vk == 49u32 || vk == 50u32) { l.set_filter((vk - 49u32).to_u64()); return true } }
         .Threads | .Compose => {}
         .Time => {
-            if vk == 67u32 && !shift && !selecting { l.run_time(.CopyWeek); return true }
+            if vk == 67u32 && !shift && !selecting { l.run_time(.Copy); return true }
+            if vk >= 49u32 && vk < 49u32 + PERIODS.len().to_u32() && !shift { l.set_filter((vk - 49u32).to_u64()); return true }
             if vk == 69u32 && !shift { l.run_time(.Correct); return true }
         }
         .Clipboard => {

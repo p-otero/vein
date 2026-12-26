@@ -39,7 +39,7 @@ fn show_ask(a: Ask) -> str {
     match a {
         .Hide => "hide", .Launch(id, admin) => "launch $id $admin", .OpenUrl(u) => "url $u", .Paste(id) => "paste $id", .CopyClip(id) => "copy $id"
         .SetLabel(id, t) => "label $id $t", .DeleteClip(id) => "delete $id", .ClearUnpinned => "clear", .SaveSnippet(id, name, text) => "save $id $name $text"
-        .AppAlias(id, t) => "alias $id $t", .SearchFiles(q) => "files $q", .LoadPreview(id) => "preview $id", .Capture(_) => "capture", .SetLauncherHotkey(h) => "hotkey ${h.canonical}"
+        .AppAlias(id, t) => "alias $id $t", .SearchFiles(q) => "files $q", .LoadPreview(id) => "preview $id", .Capture(k) => "capture ${k.key()}", .SetLauncherHotkey(h) => "hotkey ${h.canonical}", .SetItemHotkey(_, id, h) => "set $id ${h.canonical}", .ClearItemHotkey(_, id) => "unset $id"
         .SaveSetting(k, v) => "setting $k $v", .ReleaseFiles => "release", .OpenFile(p) => "open $p"
         .StartThread(t) => "thread ${t.project} ${t.message}${if t.image.len() > 0u64 { " +${t.image}" } else { "" }}${if t.worktree { " worktree" } else { "" }}${if t.open { " open" } else { "" }}"
         .OpenThread(id) => "see $id", .Track(p) => "track $p", .StopTracking => "stop", .Away(remove) => "away $remove", .Install(v) => "install $v", .Restart => "restart", .FeaturesChanged => "features"
@@ -115,6 +115,11 @@ test "launcher: time goes to a project by its name or from its view" {
     l.show_view(.Time, 0u64)
     // Without the threads that belong to no project.
     assert l.time_rows.len() == 2u64 && !l.time_new
+    // In the other periods the ones with more time go first, and the selected one stays so.
+    l.tracking.spans = [Span { id: 1i64, project: "vein", from: now - HOUR, to: 0i64 }, Span { id: 2i64, project: "Tienda Peña", from: now - 9i64 * DAY, to: now - 8i64 * DAY }]
+    assert l.on_key(control(52u32), .None) && l.period() == .Month && l.selected_project() == "vein"
+    assert l.on_key(control(67u32), .None) && l.status == "Copied · This month"
+    assert l.on_key(control(49u32), .None) && l.period() == .Today && l.nav.selected == 0u64
     assert l.on_key(press(VK_DOWN), .None) && l.on_key(press(VK_ENTER), .None) && l.took("track Tienda Peña")
     assert l.on_key(control(69u32), .None) && l.editing is .Times(_)
     l.input = Field.of("9:0x", false)
@@ -125,6 +130,33 @@ test "launcher: time goes to a project by its name or from its view" {
     assert !l.took("forget vein")
     l.run_time(.Forget)
     assert l.took("forget vein")
+}
+
+test "launcher: a shortcut in use is only replaced when the user says so" {
+    let l = sample_launcher()
+    let four = Hotkey { canonical: "control+shift+Digit4", display: "Ctrl+Shift+4" }
+    l.commands[command_at("capture-area")].hotkey = four.again()
+    l.asks.clear()
+    l.record(.Item(.Command, "annotate-area"))
+    l.choose_hotkey(four)
+    assert l.status == "Ctrl+Shift+4 belongs to Capture · Enter replaces it" && l.asks.len() == 0u64 && !(l.recording is .None)
+    // Another one that is free needs no question.
+    l.choose_hotkey(Hotkey { canonical: "alt+KeyJ", display: "Alt+J" })
+    assert l.took("set annotate-area alt+KeyJ") && !l.taking.is_set()
+    l.choose_hotkey(four)
+    assert l.on_key(press(VK_ENTER), .None) && l.asks.len() == 2u64 && show_ask(l.asks[0u64]) == "unset capture-area" && l.took("set annotate-area control+shift+Digit4")
+    // The one that opens the window stays.
+    l.choose_hotkey(Settings {}.launcher)
+    l.choose_hotkey(Settings {}.launcher)
+    assert l.asks.len() == 0u64 && l.status.starts_with("Alt+Space opens Vein")
+    l.record(.Item(.Command, "capture-area"))
+    l.choose_hotkey(four)
+    assert l.asks.len() == 0u64 && l.recording is .None
+    // The ones of a feature that is off are free.
+    l.settings.off = Feature.Screenshots.bit()
+    l.record(.Launcher)
+    l.choose_hotkey(four)
+    assert l.asks.len() == 1u64 && l.took("hotkey control+shift+Digit4")
 }
 
 test "launcher: a feature that is off leaves the search" {
@@ -173,7 +205,27 @@ test "launcher: one button brings the new version and changes to it" {
 
 test "launcher: root search ranks commands, applications and the web" {
     let l = sample_launcher()
-    assert l.root[0u64].id == "calc" && l.root.len() == 12u64
+    // What the bar of Capture offers only appears when it is searched.
+    assert l.root[0u64].id == "calc" && l.root.len() == 8u64
+    l.type_text("captura")
+    assert l.root[0u64].id == "capture-area" && l.on_key(press(VK_ENTER), .None) && l.took("capture screenshot")
+    l.settings.capture = .Annotate
+    l.show_root(0u64)
+    l.type_text("captura")
+    assert l.on_key(press(VK_ENTER), .None) && l.took("capture annotate")
+    // In the middle of a recording, a video cannot be what it starts with.
+    l.settings.capture = .Record
+    assert l.capture_kind(.Copy) == .Record && l.capture_kind(.Text) == .Text
+    l.filming = true
+    assert l.capture_kind(.Copy) == .Copy
+    l.filming = false
+    l.show_root(0u64)
+    l.type_text("screenshot")
+    assert l.root[0u64].id == "capture-area"
+    l.type_text("video")
+    assert l.root[0u64].id == "record-screen" || l.root[0u64].id == "capture-area"
+    l.type_text("annotate")
+    assert l.root[0u64].id == "annotate-area"
     l.type_text("clip")
     assert l.root[0u64].id == "clipboard-history" && l.root[l.root.len() - 1u64].kind == .WebPage
     l.type_text("vsc")
@@ -190,7 +242,7 @@ test "launcher: the command that records the screen also stops it" {
     assert l.root[0u64].title == "Record Screen"
     l.set_filming(true)
     assert l.root[0u64].id == "record-screen" && l.root[0u64].title == "Stop Recording"
-    assert l.on_key(press(VK_ENTER), .None) && l.took("capture")
+    assert l.on_key(press(VK_ENTER), .None) && l.took("capture record")
     l.set_filming(false)
     assert l.root[0u64].title == "Record Screen"
 }
@@ -238,6 +290,8 @@ test "launcher: snippets, files, settings and shortcuts" {
     l.show_view(.Settings, 0u64)
     assert l.setting_rows[0u64] is .Feature(_) && l.on_key(control(49u32), .None) && l.setting_rows[0u64] is .Shortcut
     assert l.on_key(press(VK_DOWN), .None) && l.on_key(press(VK_ENTER), .None) && l.settings.engine == 1u64 && l.took("setting search-engine DuckDuckGo")
+    assert l.on_key(press(VK_DOWN), .None) && l.on_key(press(VK_ENTER), .None) && l.settings.capture == .Annotate && l.took("setting capture annotate")
+    assert l.on_key(press(VK_ENTER), .None) && l.settings.capture == .Scroll && l.on_key(press(VK_UP), .None)
     assert l.on_key(press(VK_UP), .None) && l.on_key(press(VK_ENTER), .None) && l.recording is .Launcher
     assert l.on_key(press(65u32), .None) && l.status.starts_with("Use at least")
     assert l.on_key(control(186u32), shortcut_from_key("Semicolon", 209u32, true, false, false, false)) && l.took("hotkey control+Semicolon")

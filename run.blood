@@ -262,7 +262,7 @@ fn Runtime.run_ask(mut r: Runtime, k: Lanes, a: Ask) needs { std.sys.Fs, std.sys
 
 fn Runtime.reload_time(mut r: Runtime) needs { std.sys.Fs, std.sys.Clock, Sql, Win, Com, Display, Uia } fails { DbError } {
     r.l.time = moment()
-    let found = load_tracking(mut r.db, r.l.time.monday() - 7i64 * DAY)?
+    let found = load_tracking(mut r.db, r.l.time.tracked_from())?
     if away_from_text(setting(mut r.db, "away")?) is .Some((from, to)) { found.away_from = from; found.away_to = to }
     r.l.set_tracking(move found)
     if r.l.tracking.running() is .Some(_) && !r.told_of_locks && !r.measuring {
@@ -449,12 +449,20 @@ fn Runtime.on_hotkey(mut r: Runtime, k: Lanes, id: i32) needs { std.sys.Fs, std.
     let toggle = false
     for b in r.keys.all { if b.id == id { match b.action { .Launcher => toggle = true, .Command(i) => command = .Some(i), .Application(a) => app = a.clone() } } }
     r.l.time = moment()
+    // While a shortcut is recorded, the ones in use are only an answer.
+    if r.shown && previous == 0u64 && !(r.l.recording is .None) {
+        let pressed = if toggle { r.l.settings.launcher.again() } else if command is .Some(i) { r.l.commands[i].hotkey.again() } else if r.l.app_at(app) is .Some(i) { r.l.apps[i].hotkey.again() } else { Hotkey {} }
+        if pressed.is_set() { r.l.choose_hotkey(pressed) }
+        r.dirty = true
+        return
+    }
     if toggle { if r.shown && previous == 0u64 { r.l.hide() } else { r.l.show_root(previous); r.open_window() } }
     if command is .Some(i) {
         match commands()[i].target {
             .View(view) => if r.shown && previous == 0u64 && r.l.nav.view == view { r.l.hide() } else { r.l.show_view(view, previous); r.open_window() }
             // The launcher stays as it is: it may be what the user wants to capture.
-            .Capture(kind) => r.l.asks.push(.Capture(kind))
+            // The one that captures anything also ends a recording.
+            .Capture(kind) => r.l.asks.push(.Capture(if kind == .Copy && r.film.process != 0u64 { .Record } else { r.l.capture_kind(kind) }))
             // These answer with a sound: the launcher may not be open.
             .Do => if commands()[i].id == .StopTracking { r.l.stop_tracking(); let _ = Win.beep(0u32) } else { r.l.install_update() }
         }
@@ -681,7 +689,9 @@ fn Runtime.on_char(mut r: Runtime, w: u64) {
 fn Runtime.start_capture(mut r: Runtime, kind: CaptureKind) needs { Win, Mem, Ocr, Display, Desk, Uia } {
     if r.overlay is .Some(_) { return }
     if kind == .Record && r.film.process != 0u64 { r.stop_film(); return }
-    r.overlay = open_overlay(kind, r.closed, r.l.offers(.Threads) && !r.l.drafting())
+    let kinds: Vec<CaptureKind> = []
+    for k in KINDS { if if k == .Record { r.l.offers(.Recording) && r.film.process == 0u64 } else { r.l.offers(.Screenshots) } { kinds.push(k) } }
+    r.overlay = open_overlay(kind, move kinds, r.closed, r.l.offers(.Threads) && !r.l.drafting())
     r.closed = false
     if r.overlay is .None { r.l.say("Could not capture the screen: Windows does not let it be copied") }
 }
@@ -723,8 +733,8 @@ fn Runtime.on_overlay(mut r: Runtime, k: Lanes, m: [u64; 6]) -> bool needs { std
     if move one is .Some(o) {
         let step = o.on_message(m[1].to_u32(), m[2], m[3].to_i64())
         if step == .Continue { r.overlay = .Some(move o) } else {
-            let zone = if (o.kind == .Scroll || o.kind == .Record) && step == .Finish { (o.s.selection ?? NOWHERE).shared(o.shot.area) } else { NOWHERE }
-            let filming = o.kind == .Record
+            let zone = if (o.s.kind == .Scroll || o.s.kind == .Record) && step == .Finish { (o.s.selection ?? NOWHERE).shared(o.shot.area) } else { NOWHERE }
+            let filming = o.s.kind == .Record
             let picture = ""
             if step == .Send {
                 // It opens while the capture is still in front, or Windows would not let it come.
@@ -733,12 +743,13 @@ fn Runtime.on_overlay(mut r: Runtime, k: Lanes, m: [u64; 6]) -> bool needs { std
                 r.l.compose_with(picture, o.previous)
                 r.open_window()
             }
+            let reads = o.s.kind == .Text
             let dib = o.close(step)
             if !zone.is_empty() && filming { r.start_film(zone) } else if !zone.is_empty() {
                 r.l.say("Scrolling capture… press Esc to stop")
                 let _ = k.images.try_send(.Scroll(zone))
             } else if picture.len() > 0u64 { let _ = k.images.try_send(.Attach(move dib, move picture, r.l.time)) }
-            else if dib.len() > 0u64 { let _ = k.images.try_send(.Captured(move dib, o.kind == .Text)) }
+            else if dib.len() > 0u64 { let _ = k.images.try_send(.Captured(move dib, reads)) }
             // A copy of every screen was just freed.
             give_back_memory()
         }

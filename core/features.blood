@@ -15,7 +15,7 @@ pub fn Feature.name(f: Feature) -> str {
 }
 
 pub fn Feature.detail(f: Feature) -> str {
-    match f { .Threads => "Start threads in your projects", .Time => "Projects, today and this week", .Clipboard => "Off also stops recording what you copy", .Screenshots => "Area, annotations, scrolling and text", .Recording => "Video with the sound of the PC", .Files => "Files and folders by name", .Snippets => "Texts to paste", .Web => "Addresses and searches" }
+    match f { .Threads => "Start threads in your projects", .Time => "Projects by day, week and month", .Clipboard => "Off also stops recording what you copy", .Screenshots => "Area, annotations, scrolling and text", .Recording => "Video with the sound of the PC", .Files => "Files and folders by name", .Snippets => "Texts to paste", .Web => "Addresses and searches" }
 }
 
 /// Its place in the set of the ones that are off.

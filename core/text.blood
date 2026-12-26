@@ -34,7 +34,10 @@ pub fn Moment.file_stamp(m: Moment) -> str {
     "${date_of(day)} ${two(seconds / 3600i64)}.${two(seconds / 60i64 % 60i64)}.${two(seconds % 60i64)}"
 }
 
-fn date_of(day: i64) -> str {
+fn date_of(day: i64) -> str { let (year, month, d) = civil(day); "$year-${two(month)}-${two(d)}" }
+
+/// The year, the month and the day of the month.
+fn civil(day: i64) -> (i64, i64, i64) {
     // Gregorian date of a day counted from 1970-01-01 (Howard Hinnant's algorithm).
     let shifted = day + 719468i64
     let era = div_floor(shifted, 146097i64)
@@ -45,7 +48,7 @@ fn date_of(day: i64) -> str {
     let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
     let month = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
     let year = yoe + era * 400i64 + if month <= 2i64 { 1i64 } else { 0i64 }
-    "$year-${two(month)}-${two(d)}"
+    (year, month, d)
 }
 
 /// The first line of a text that is not empty, short enough for a list row.

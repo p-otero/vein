@@ -38,6 +38,8 @@ Typing a search in 0.1.1 takes about 58 % less CPU than in 0.1.0, with the same 
 
 0.2.1 adds T3 threads, time tracking and one-click updates: 0.18 MiB more in the program (1.85 MiB) and up to 0.15 MB more private memory with the window open; idle CPU stays the same.
 
+0.2.2 puts every capture in one command and adds weeks and months to the time of each project. Built with Blood 0.0.23, the program goes down to 1.69 MiB, and uses about 0.4 MB less private memory both hidden and with the window open.
+
 ## Install
 
 Download one of these from [Releases](https://github.com/p-otero/vein/releases/latest):
@@ -57,11 +59,12 @@ The files are not signed yet, so Windows may show a blue **"Windows protected yo
 - **Application launcher** with icons, frecency ranking, aliases, per-app hotkeys and run-as-administrator.
 - **Clipboard history** for text, links, code, colors and images, with live previews, pins, labels, type filters and password-manager exclusion (`ExcludeClipboardContentFromMonitorProcessing` / `CanIncludeInClipboardHistory`).
 - **OCR in images** via Windows' built-in `Windows.Media.Ocr` (WinRT), making screenshots searchable by their text and allowing direct text copy.
-- **Screen capture & annotations** (area or window, HDR-aware) with arrows, boxes, freehand pen, text, redaction and notes.
+- **Capture**: one command, and one hotkey, for everything on the screen. It starts as a plain screenshot: drag over an area or click a window and it is copied. The settings can make it start with any of the others. The bar at the top, or the keys `1` to `5`, changes it to annotations, a scrolling screenshot, a video or the text in it. Each one can still be searched by its name and have a hotkey of its own. During a recording, the hotkey of **Capture** stops it.
+- **Annotations** (HDR-aware) with arrows, boxes, freehand pen, text, redaction and notes.
 - **Scrolling screenshot**: select any scrollable region or window, automatically scroll and stitch newly revealed rows (handling sticky headers/footers and ignoring moving scrollbars; press `Esc` at any time to stop early and copy what was captured so far).
 - **Screen recording**: pick an area, a window or a whole screen and get an MP4 (H.264, up to 60 fps) with the pointer and the sound of the PC. Stop it with the same command or its hotkey, the clock on the screen or the tray icon; the file goes to `Videos\Vein` and to the clipboard, ready to paste. The recorder runs in a process of its own that ends with the recording. Limits: one screen at a time and not rotated, no microphone, and HDR content may look too bright.
 - **T3 Code**: write `t3 project message` and press `Enter` to start a thread in that project without leaving what you are doing (`Ctrl+Enter` also opens it). Threads that wait for an answer come first when Vein opens, and an annotated screenshot can go to a thread with the `T3` button. It only appears when T3 Code is on the PC, and works through its own `t3` command. The command takes no attachments, so the message carries the path of the picture, kept in `%LOCALAPPDATA%\Vein\t3` for 30 days.
-- **Time tracking**: `fichar project` or `track project` starts, switches or stops, and **Track Time** shows the day and the week by project, lets you correct today's times and copies a week as a table. When the PC was locked, asleep or off for more than 5 minutes, Vein asks whether to take that time out.
+- **Time tracking**: `fichar project` or `track project` starts, switches or stops, and **Track Time** shows the time of each project today, this week, last week, this month or last month (`Ctrl+1` to `Ctrl+5`), lets you correct today's times and copies what it shows as a table for a spreadsheet (`Ctrl+C`). When the PC was locked, asleep or off for more than 5 minutes, Vein asks whether to take that time out.
 - **Turn features on or off** with the settings button: one that is off leaves the search, frees its shortcuts and does no work in the background.
 - **Updates in one click**: Vein downloads the new version from GitHub Releases, checks its SHA-256 and restarts.
 - **File search** via Windows Search Index, **snippets** with inline editor, **web search**, **action menu** (`Ctrl+K`) and **Settings** (`Ctrl+,`).
@@ -91,7 +94,7 @@ vein/
 
 ## Build
 
-Requires a Windows x86-64 build of [Blood](https://github.com/anomalyco/blood) (`0.0.19+`), Clang/LLVM with `lld-link`, Visual Studio Build Tools (C++), and Python 3 (for the PE post-processing step that sets the GUI subsystem, icon and `VS_VERSION_INFO` until Blood supports them natively).
+Requires a Windows x86-64 build of [Blood](https://github.com/anomalyco/blood) (`0.0.23`, from its releases), Clang/LLVM with `lld-link`, Visual Studio Build Tools (C++), and Python 3 (for the PE post-processing step that sets the GUI subsystem, icon and `VS_VERSION_INFO` until Blood supports them natively).
 
 ```powershell
 # Run unit tests
@@ -112,7 +115,7 @@ blood test
 
 ## Status
 
-Vein is built on pre-alpha Blood (`0.0.19`) with experimental Windows support. Expect rough edges as Blood evolves.
+Vein is built on pre-alpha Blood (`0.0.23`) with experimental Windows support. Expect rough edges as Blood evolves.
 
 ## License
 

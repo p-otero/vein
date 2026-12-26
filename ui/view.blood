@@ -70,7 +70,7 @@ pub fn Look.draw(mut v: Look, mut l: Launcher) needs { Win } {
         .Settings => { v.pages(l); v.settings(mut l) }
         .Threads => v.threads(mut l)
         .Compose => v.compose(mut l)
-        .Time => v.time(mut l)
+        .Time => { v.periods(l); v.time(mut l) }
         .Snippets => if l.drafting() { v.editor(mut l) } else { v.snippets(mut l) }
     }
     v.c.hairline(0.0, FOOTER, WIDTH, 0.0, BORDER)
@@ -587,6 +587,7 @@ fn Look.settings(mut v: Look, mut l: Launcher) needs { Win } {
         match l.setting_rows[i] {
             .Shortcut => { icon = .Keyboard; used = v.keys(l.settings.launcher.display, right, middle) }
             .SearchEngine => { icon = .Globe; used = v.badge(ENGINES[l.settings.engine], right, middle) }
+            .Capture => { icon = .Crop; detail = "The bar still offers the others"; used = v.badge(capture_name(l.settings.capture), right, middle) }
             .UpdateChecks => { icon = .Bell; detail = "Asks GitHub once a day"; used = v.badge(if l.settings.check_updates { "On" } else { "Off" }, right, middle) }
             .Version => {
                 icon = .Download
@@ -728,7 +729,10 @@ fn Look.update_button(mut v: Look, l: Launcher, right: f32) -> f32 needs { Win }
 
 fn Look.footer(mut v: Look, l: Launcher) needs { Win } {
     let x = WIDTH - 16.0
-    if !(l.editing is .None) || !(l.recording is .None) { x = v.tip("Esc", "Cancel", x, .None, "") }
+    if !(l.editing is .None) || !(l.recording is .None) {
+        x = v.tip("Esc", "Cancel", x, .None, "")
+        if !(l.recording is .None) && l.taking.is_set() { x = v.tip("Enter", "Replace", x, .None, "") }
+    }
     else {
         if l.nav.view != .Threads { x = v.tip("Tab", "Actions", x, .Actions, "Show actions") }
         match l.nav.view {
@@ -743,7 +747,7 @@ fn Look.footer(mut v: Look, l: Launcher) needs { Win } {
             .Compose => { x = v.tip("Enter", "Start", x, .None, ""); x = v.tip("Ctrl+Enter", "Start and Open", x, .None, "") }
             .Time => {
                 x = v.tip("Enter", l.time_verb(), x, .None, "")
-                x = v.tip("Ctrl+C", "Copy Week", x, .None, "")
+                x = v.tip("Ctrl+C", "Copy", x, .None, "")
             }
             .Snippets => { x = v.tip("Enter", "Paste", x, .None, ""); x = v.tip("Ctrl+N", "New", x, .NewSnippet, "New snippet") }
         }
@@ -774,7 +778,7 @@ fn menu_of(l: Launcher) -> Vec<MenuItem> {
         }
         .Files => for a in file_actions() { items.push(MenuItem { icon: match a { .Open => .ExternalLink, .ShowInExplorer => .FolderOpen, .CopyPath => .Copy }, label: a.label(), keys: a.shortcut() }) }
         .Settings => for a in l.actions_of_setting() {
-            items.push(MenuItem { icon: match a { .ChangeShortcut => .Keyboard, .ResetShortcut | .CheckNow => .RefreshCw, .SearchWith(_) => .Globe, .TurnUpdatesOn | .TurnUpdatesOff => .Bell, .Install => .Download, .OpenDownload => .ExternalLink, .RecordAgain => .ClipboardList, .TurnOn(f) | .TurnOff(f) => feature_icon(f) }, label: a.label() })
+            items.push(MenuItem { icon: match a { .ChangeShortcut => .Keyboard, .ResetShortcut | .CheckNow => .RefreshCw, .SearchWith(_) => .Globe, .CaptureWith(_) => .Crop, .TurnUpdatesOn | .TurnUpdatesOff => .Bell, .Install => .Download, .OpenDownload => .ExternalLink, .RecordAgain => .ClipboardList, .TurnOn(f) | .TurnOff(f) => feature_icon(f) }, label: a.label() })
         }
         .Threads => {}
         .Compose => for a in l.thread_actions() {
@@ -791,8 +795,7 @@ fn menu_of(l: Launcher) -> Vec<MenuItem> {
             let (icon, label, keys): (Icon, str, str) = match a {
                 .StartOrStop => (if l.time_verb() == "Stop" { .Square } else { .Play }, l.time_verb(), "Enter")
                 .Correct => (.Pencil, "Correct Today’s Times", "Ctrl+E")
-                .CopyWeek => (.Copy, "Copy This Week", "Ctrl+C")
-                .CopyLastWeek => (.Copy, "Copy Last Week", "")
+                .Copy => (.Copy, "Copy as a Table", "Ctrl+C")
                 .Forget => (.Trash2, if l.confirming == .ForgetProject { "Confirm: Delete All Its Time" } else { "Delete Project and Its Time" }, "")
             }
             items.push(MenuItem { icon, label: move label, keys: move keys, red: a == .Forget, group: a == .Correct || a == .Forget })
