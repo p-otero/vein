@@ -94,7 +94,7 @@ vein/
 
 ## Build
 
-Requires a Windows x86-64 build of [Blood](https://github.com/anomalyco/blood) (`0.0.28`, from its releases), Clang/LLVM with `lld-link`, Visual Studio Build Tools (C++), and Python 3 (for the PE post-processing step that sets the GUI subsystem, icon and `VS_VERSION_INFO` until Blood supports them natively).
+Requires a Windows x86-64 build of [Blood](https://github.com/anomalyco/blood) (`0.0.30`, from its releases), Clang/LLVM with `lld-link`, Visual Studio Build Tools (C++), and Python 3 (for the PE post-processing step that sets the GUI subsystem, icon and `VS_VERSION_INFO` until Blood supports them natively).
 
 ```powershell
 # Run unit tests
@@ -115,7 +115,7 @@ blood test
 
 ## Status
 
-Vein is built on pre-alpha Blood (`0.0.28`) with experimental Windows support. Expect rough edges as Blood evolves.
+Vein is built on pre-alpha Blood (`0.0.30`) with experimental Windows support. Expect rough edges as Blood evolves.
 
 ## License
 
